@@ -127,6 +127,13 @@ fs.writeFileSync(path.join(root, 'hetu', 'build.json'), JSON.stringify({
   changed: args.changed,
   upstream: pins
 }, null, 2) + '\n');
+// The ONLYOFFICE version for the bridge's stand-in server (it must name the same version as the editor).
+fs.writeFileSync(path.join(root, 'hetu', 'build.js'), '// Written by tools/assemble.mjs from UPSTREAM.env.\n' +
+  'window.HETU_OFFICE_BUILD = ' + JSON.stringify({
+    build: args.build,
+    onlyofficeVersion: pins.ONLYOFFICE_VERSION,
+    onlyofficeBuild: Number(pins.ONLYOFFICE_BUILD)
+  }) + ';\n');
 
 // The bridge page.
 let index = fs.readFileSync(path.join(repo, 'bridge', 'index.html'), 'utf8');
@@ -140,6 +147,12 @@ const must = [
   'web-apps/apps/spreadsheeteditor/main/index.html',
   'web-apps/apps/presentationeditor/main/index.html',
   'web-apps/apps/pdfeditor/main/index.html',
+  // the built screens (the build must not have skipped them)
+  ...['documenteditor', 'spreadsheeteditor', 'presentationeditor', 'pdfeditor'].flatMap((a) =>
+    [`web-apps/apps/${a}/main/app.js`, `web-apps/apps/${a}/main/code.js`]),
+  // the phone screens (bridge.js uses them on phones)
+  ...['documenteditor', 'spreadsheeteditor', 'presentationeditor'].flatMap((a) =>
+    [`web-apps/apps/${a}/mobile/index.html`, `web-apps/apps/${a}/mobile/dist/js/app.js`]),
   'sdkjs/word/sdk-all-min.js',
   'sdkjs/cell/sdk-all-min.js',
   'sdkjs/slide/sdk-all-min.js',
@@ -147,7 +160,8 @@ const must = [
   'x2t/x2t.js',
   'x2t/x2t.wasm',
   'hetu/bridge.js',
-  'hetu/origins.js'
+  'hetu/origins.js',
+  'hetu/build.js'
 ];
 for (const m of must) if (!fs.existsSync(path.join(root, m))) problems.push(`missing ${m}`);
 const fontCount = fs.existsSync(path.join(root, 'fonts')) ? fs.readdirSync(path.join(root, 'fonts')).length : 0;
@@ -163,6 +177,8 @@ for (const ed of ['word', 'cell', 'slide']) {
   }
   if (!found) problems.push(`the Hetu change is not in sdkjs/${ed}`);
 }
+// Plain files and folders only (the deploy refuses links too).
+walk(out, (p) => { if (fs.lstatSync(p).isSymbolicLink()) problems.push(`link: ${path.relative(out, p)}`); });
 // No inline scripts left anywhere.
 walk(out, (p) => {
   if (!/\.html?$/i.test(p)) return;

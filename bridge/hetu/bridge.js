@@ -26,6 +26,12 @@
 
   var VERSION = 1;
   var APP_ORIGINS = (window.HETU_OFFICE_APP_ORIGINS || []).slice();
+  // The ONLYOFFICE version of this build (hetu/build.js, written by tools/assemble.mjs from UPSTREAM.env): the
+  // stand-in server must name the same version as the editor, or the editor asks to reload.
+  var BUILD = {
+    version: String((window.HETU_OFFICE_BUILD && window.HETU_OFFICE_BUILD.onlyofficeVersion) || '9.3.0'),
+    number: Number((window.HETU_OFFICE_BUILD && window.HETU_OFFICE_BUILD.onlyofficeBuild) || 140)
+  };
   var KINDS = {
     docx: { documentType: 'word', mode: 'edit', x2t: true },
     xlsx: { documentType: 'cell', mode: 'edit', x2t: true },
@@ -49,6 +55,11 @@
   var dirty = false;
   var announceNext = false; // after a save: say "dirty: true" again on the next change
   var changedSinceSave = false;
+  // The editor's own "modified" state: true from an edit until the editor has handed that edit to the (stand-in)
+  // server, which it does on a timer (about 2 s). Used by save, so edits made BEFORE a save are not taken for
+  // edits made after it.
+  var editorModified = false;
+  var saving = false;
   var mediaFiles = {}; // 'media/x.png' -> bytes written into x2t for the save (pasted images)
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -233,7 +244,7 @@
       });
       try { fs.unlink('/working/Editor.bin'); } catch (e) { /* ignore */ }
       return urls;
-    }) : Promise.resolve({ 'Editor.bin': blobUrl(buf, 'application/pdf') });
+    }) : Promise.resolve({ 'origin.pdf': blobUrl(buf, 'application/pdf') });
 
     prepared.then(function (urls) {
       if (state !== 'opening') return;
@@ -324,14 +335,17 @@
           dirty = false;
           changedSinceSave = false;
           announceNext = false;
+          editorModified = false;
           post('opened');
         },
         onDocumentStateChange: function (e) {
-          if (state === 'open' && e && e.data === true) setDirty();
+          if (!e) return;
+          editorModified = e.data === true;
+          if (state === 'open' && e.data === true) setDirty();
         },
+        // The editor reports only errors it cannot go on from (web-apps reportError): always passed on.
         onError: function (e) {
-          var critical = !e || !e.data || e.data.errorCode === undefined || state === 'opening';
-          if (critical) fail('editor ' + (e && e.data ? e.data.errorCode : ''));
+          fail('editor ' + (e && e.data ? e.data.errorCode : ''));
         }
       }
     });
@@ -346,18 +360,46 @@
     return w.editor || w.editorCell || (w.Asc && w.Asc.editor) || null;
   }
 
+  // Waits (at most about 6 s) until the editor has handed its pending edits over, so that every edit made before
+  // the save is in the file AND has already been counted; an edit after the file is taken then really is "after".
+  // The editor's state messages come a moment later (they are posted between the frames), hence the first 300 ms,
+  // e.g. for the cell that was just finished.
+  function editsHandedOver() {
+    return new Promise(function (resolve) {
+      var started = Date.now();
+      (function check() {
+        var waited = Date.now() - started;
+        if (waited >= 300 && (!editorModified || state !== 'open' || waited > 6000)) return resolve();
+        setTimeout(check, 100);
+      })();
+    });
+  }
+
   function onSave() {
     if (state !== 'open' || !kind || !kind.x2t) throw new Error('nothing to save');
+    if (saving) return; // the app waits for the answer of the first save
     var api = editorApi();
     if (!api || typeof api.asc_nativeGetFile !== 'function') throw new Error('editor not ready');
     // A spreadsheet cell being typed in is finished first (as Enter would).
     try { if (typeof api.asc_closeCellEditor === 'function') api.asc_closeCellEditor(); } catch (e) { /* ignore */ }
+    saving = true;
+    editsHandedOver().then(function () {
+      if (state !== 'open') throw new Error('closed');
+      return takeFile(api);
+    }).catch(function (err) {
+      fail('save', err);
+    }).then(function () {
+      saving = false;
+    });
+  }
+
+  function takeFile(api) {
     var bin = api.asc_nativeGetFile();
     if (typeof bin !== 'string' || !bin.length) throw new Error('editor gave no file');
     // Taken now: changes after this point are "after the save".
     changedSinceSave = false;
     announceNext = true;
-    loadX2t().then(function (x2t) {
+    return loadX2t().then(function (x2t) {
       var fs = x2t['FS'];
       Object.keys(mediaFiles).forEach(function (p) {
         try { fs.writeFile('/working/' + p, mediaFiles[p]); } catch (e) { /* ignore */ }
@@ -369,8 +411,6 @@
       try { fs.unlink(out); } catch (e) { /* ignore */ }
       var copy = bytes.slice().buffer;
       post('saved', { bytes: copy }, [copy]);
-    }).catch(function (err) {
-      fail('save', err);
     });
   }
 
@@ -383,6 +423,7 @@
 
   function onClose() {
     state = 'closed';
+    editorModified = false;
     try { if (editor) editor.destroyEditor(); } catch (e) { /* ignore */ }
     editor = null;
     blobUrls.forEach(function (u) { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } });
@@ -403,7 +444,9 @@
     changes: 0,
     userId: 'hetu',
     imageN: 0,
+    opened: false,
     reset: function () {
+      this.opened = false;
       this.socket = null;
       this.locks = {};
       this.changes = 0;
@@ -421,8 +464,8 @@
           light: false,
           mode: 0,
           rights: 1, // Edit
-          buildVersion: '9.3.0',
-          buildNumber: 140,
+          buildVersion: BUILD.version,
+          buildNumber: BUILD.number,
           protectionSupport: false,
           isAnonymousSupport: true,
           liveViewerSupport: false,
@@ -467,14 +510,17 @@
         }],
         locks: data.editorType === 0 ? {} : [],
         indexUser: indexUser,
-        buildVersion: '9.3.0',
-        buildNumber: 140,
+        buildVersion: BUILD.version,
+        buildNumber: BUILD.number,
         licenseType: 3,
         settings: {},
         openedAt: now
       });
-      if (this.urls) {
-        this.send({ type: 'documentOpen', data: { type: 'open', status: 'ok', data: this.urls } });
+      // The file is handed over once, on the first sign-in of this editor; a later sign-in (reconnect) must not
+      // reload it (the edits would be lost).
+      if (this.urls && !this.opened) {
+        this.opened = true;
+        this.send({ type: 'documentOpen', data: { type: 'open', status: 'ok', openedAt: now, data: this.urls } });
       }
     },
     getLock: function (data) {
@@ -527,8 +573,13 @@
     // Pasted images: the editor asks the server to store them and give back addresses. Here they stay in this page
     // (blob: addresses) and are handed to x2t on save. Images from other web addresses are not fetched.
     openDocument: function (message) {
-      if (!message || message.c !== 'imgurls') return;
+      if (!message) return;
       var self = this;
+      if (message.c !== 'imgurls') {
+        // Download-as, print, passwords etc. need the real server: answered "not possible" so the editor goes on.
+        this.send({ type: 'documentOpen', data: { type: String(message.c || ''), status: 'err', data: '-1' } });
+        return;
+      }
       var items = Array.isArray(message.data) ? message.data : [];
       Promise.all(items.map(function (src) {
         if (typeof src !== 'string' || !/^(data:image\/|blob:)/i.test(src)) return Promise.resolve(null);
@@ -543,10 +594,16 @@
           });
         }).catch(function () { return null; });
       })).then(function (urls) {
-        var ok = urls.filter(function (u) { return u; });
+        // One answer per picture, in the same order (the editor matches them by position), as the server does.
+        var failed = 0;
+        var list = urls.map(function (u) {
+          if (u) return u;
+          failed += 1;
+          return { url: 'error', path: 'error' };
+        });
         self.send({
           type: 'documentOpen',
-          data: { type: 'imgurls', status: 'ok', data: { urls: ok, error: ok.length === items.length ? 0 : -1 } }
+          data: { type: 'imgurls', status: 'ok', data: { urls: list, error: failed ? -104 : 0 } } // -104 = UPLOAD_URL
         });
       });
     }
@@ -580,6 +637,7 @@
   };
   FakeSocket.prototype._deliver = function (obj) {
     var self = this;
+    obj = JSON.parse(JSON.stringify(obj)); // a copy, as over a socket (nothing shared between the two pages)
     setTimeout(function () { if (self.connected && server.socket === self) self._fire('message', obj); }, 0);
   };
   FakeSocket.prototype.connect = function () {
@@ -599,7 +657,9 @@
   FakeSocket.prototype.close = FakeSocket.prototype.disconnect;
   FakeSocket.prototype.emit = function (ev, data) {
     if (ev !== 'message' || !this.connected) return this;
-    setTimeout(function () { server.onMessage(data); }, 0);
+    var copy;
+    try { copy = JSON.parse(JSON.stringify(data)); } catch (e) { return this; }
+    setTimeout(function () { server.onMessage(copy); }, 0);
     return this;
   };
 

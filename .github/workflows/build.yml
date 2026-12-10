@@ -148,7 +148,8 @@ jobs:
           (cd src/web-apps/translation && python3 merge_and_check.py)
           cd src/web-apps/build
           npm install --no-audit --no-fund
-          grunt --force
+          # no --force: a failed step must fail the build (run 1 needed none)
+          grunt
       - name: Build sdkjs (ONLYOFFICE's Grunt build, ADVANCED)
         run: |
           set -euo pipefail
