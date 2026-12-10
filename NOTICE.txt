@@ -1,0 +1,24 @@
+Hetu Office editor
+
+Hetu Office uses the editors of ONLYOFFICE by Ascensio System SIA (ONLYOFFICE Docs, web-apps and sdkjs, version
+9.3.0 build 140), licensed under the GNU Affero General Public License version 3 (LICENSE.txt), changed by
+TRANSMONY Ltd. This is not the original ONLYOFFICE software.
+
+ONLYOFFICE is a trademark of Ascensio System SIA. The ONLYOFFICE logo is kept as the licence requires
+(GNU AGPL v3 section 7(b)); no right to use the ONLYOFFICE trademarks is granted or claimed (section 7(e)).
+
+The file converter x2t is ONLYOFFICE core 9.3.0 build 140 (Ascensio System SIA, GNU AGPL v3), compiled to
+WebAssembly with the changes of github.com/cryptpad/onlyoffice-x2t-wasm (XWiki CryptPad Team, GNU AGPL v3).
+The fonts are those of github.com/ONLYOFFICE/core-fonts, each under its own open font licence.
+
+What TRANSMONY Ltd. changed (latest change: 10 December 2026):
+  - sdkjs, common/editorscommon.js, function getSocketIO: when the page that holds the editor offers a local
+    stand-in (window.parent.HetuOfficeSocketIO), the editor uses it instead of a network connection to a document
+    server (patches/sdkjs/0001-hetu-local-socket.patch).
+  - Added the Hetu bridge page (index.html, hetu/), which hands the file between the Hetu app and the editor inside
+    the browser and converts it with x2t.
+  - Build only: inline scripts of the built pages are moved into files beside them, the service worker is left out,
+    and the font list is made from the core-fonts only (tools/assemble.mjs, .github/workflows/build.yml).
+
+Complete corresponding source code: https://github.com/transmony-hub/hetu-office-editor (the release of the same
+name as the build, see hetu/build.json, lists every upstream version used).

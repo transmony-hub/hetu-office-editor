@@ -1,0 +1,68 @@
+# Hetu Office editor
+
+The Word, Excel and PowerPoint editor (and PDF viewer) of the Hetu app, **based on ONLYOFFICE**.
+
+Hetu Office uses the editors of [ONLYOFFICE](https://www.onlyoffice.com) by Ascensio System SIA (ONLYOFFICE Docs:
+[web-apps](https://github.com/ONLYOFFICE/web-apps) and [sdkjs](https://github.com/ONLYOFFICE/sdkjs), version 9.3.0
+build 140), licensed under the GNU Affero General Public License version 3 ([LICENSE.txt](LICENSE.txt)), changed by
+TRANSMONY Ltd. **This is not the original ONLYOFFICE software.** ONLYOFFICE is a trademark of Ascensio System SIA.
+The ONLYOFFICE logo and all of ONLYOFFICE's copyright and licence notices are kept unchanged.
+
+This repository is the complete source of the editor that the Hetu app serves: it holds our changes, the exact
+upstream versions (UPSTREAM.env) and the build that fetches them, applies the changes and builds the files we serve.
+
+## How it works
+
+There is no document server. The Hetu app unlocks a file on the device, opens this editor in a sandboxed frame from
+its own address, and hands the file over in memory (`postMessage`). The editor converts it in the browser, the person
+edits it, and on Save the editor converts it back and hands the file to the app, which locks it again. The file never
+leaves the browser.
+
+* `bridge/index.html`, `bridge/hetu/bridge.js`: the page the app opens. It
+  * talks to the app (messages `{ hetuOffice: 1, type, ... }`: editor to app `ready`, `opened`, `dirty`, `saved`,
+    `error`; app to editor `open`, `save`, `clean`, `close`), only with the app addresses in `bridge/hetu/origins.js`;
+  * converts `.docx` `.xlsx` `.pptx` with x2t (ONLYOFFICE core compiled to WebAssembly) to the editor's own format and
+    back;
+  * stands in for the ONLYOFFICE document server for one person (licence, open, locks, save acknowledgements), in the
+    page, keeping nothing.
+* `patches/sdkjs/0001-hetu-local-socket.patch`: **our only change to ONLYOFFICE's code.** In
+  `common/editorscommon.js`, `getSocketIO()` returns the bridge's stand-in when the page holding the editor offers one
+  (`window.parent.HetuOfficeSocketIO`); otherwise nothing changes.
+* `tools/assemble.mjs`: puts the built parts together. The editor's address sends a strict Content-Security-Policy
+  (no inline scripts), so the inline `<script>` blocks of the built pages are moved into files beside them, unchanged.
+  The editors' service worker is left out (nothing is cached in the browser), and the bridge wipes the editors' small
+  settings from the browser's storage when it starts and when it closes.
+
+## Upstream versions
+
+All parts are ONLYOFFICE 9.3.0 build 140 (tag `v9.3.0.140`), so the editor and the converter use the same file format.
+See [UPSTREAM.env](UPSTREAM.env):
+
+| Part | Source | Version |
+| --- | --- | --- |
+| Editor engine | github.com/ONLYOFFICE/sdkjs | `v9.3.0.140` (33521f0c) + our patch |
+| Editor screens | github.com/ONLYOFFICE/web-apps | `v9.3.0.140` (1dbf9a56) |
+| Converter x2t | github.com/cryptpad/onlyoffice-x2t-wasm (ONLYOFFICE core `v9.3.0.140` with the changes to compile it to WebAssembly, by the CryptPad team, AGPL v3) | 96886ff1 |
+| Font list and previews | ONLYOFFICE's own tools in the official image `onlyoffice/documentserver:9.3.0` (pinned by digest), from the fonts of github.com/ONLYOFFICE/core-fonts only | 9.3.0 |
+
+## Build
+
+`.github/workflows/build.yml` (GitHub Actions, Ubuntu) builds everything from source on every push to `main`:
+
+1. **x2t**: the Dockerfile of onlyoffice-x2t-wasm at the pinned commit (`docker build --target output`), cached by
+   commit;
+2. **fonts**: `allfontsgen` and `allthemesgen` from the pinned DocumentServer image, over the core-fonts only;
+3. **editor**: web-apps and sdkjs at the pinned commits, our patch applied, built with ONLYOFFICE's own Grunt builds
+   (`grunt` in `web-apps/build`, `grunt --level=ADVANCED` in `sdkjs/build`), as ONLYOFFICE's build_tools do;
+4. **site**: `tools/assemble.mjs`; the result is uploaded as the workflow artifact and published as a release
+   (`v9.3.0.140-hetu.<run>`, a `.tar.gz` and its SHA-256). The Hetu app's deploy takes a release by its tag and
+   checks the SHA-256.
+
+The site is `index.html` (the bridge page) and `v/<build>/` (everything else, never changed once published).
+
+## Licence
+
+GNU Affero General Public License version 3, see [LICENSE.txt](LICENSE.txt) and [NOTICE.txt](NOTICE.txt). The
+ONLYOFFICE parts keep their own licence headers and notices, including the additional terms under AGPL section 7
+(keep the original product logo; no trademark rights). Changes by TRANSMONY Ltd.: Copyright (C) 2026 TRANSMONY Ltd.,
+GNU AGPL v3.

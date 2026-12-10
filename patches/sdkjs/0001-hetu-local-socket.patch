@@ -1,0 +1,23 @@
+diff --git a/common/editorscommon.js b/common/editorscommon.js
+index bbaa225..681bb7d 100644
+--- a/common/editorscommon.js
++++ b/common/editorscommon.js
+@@ -211,6 +211,18 @@
+ 
+ 	function getSocketIO()
+ 	{
++		// Hetu Office (changed by TRANSMONY Ltd., 10 Dec 2026): there is no document server. When the page that holds
++		// this editor (same origin) offers a local stand-in, the editor talks to it instead of a network socket, so the
++		// document never leaves the browser. Without it, nothing changes.
++		try
++		{
++			var hetuParent = window.parent;
++			if (hetuParent && hetuParent !== window && typeof hetuParent['HetuOfficeSocketIO'] === 'function')
++				return hetuParent['HetuOfficeSocketIO'];
++		}
++		catch (e)
++		{
++		}
+ 		return typeof window['io'] === 'function' ? window['io'] : require("socketio");
+ 	}
+ 

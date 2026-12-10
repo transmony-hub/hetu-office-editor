@@ -1,0 +1,232 @@
+# Builds the Hetu Office editor from source: the pinned ONLYOFFICE versions (UPSTREAM.env) + our patch + the bridge.
+# The result is the workflow artifact "hetu-office-editor-site" and a release v<ONLYOFFICE version>-hetu.<run>
+# (a .tar.gz of the site and its SHA-256), which the Hetu app's deploy takes by tag and checks.
+name: Build Hetu Office editor
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  x2t:
+    name: Converter x2t (WebAssembly)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Read the pins
+        run: grep -E '^[A-Z0-9_]+=' UPSTREAM.env >> "$GITHUB_ENV"
+      - name: Cached build of this x2t commit
+        id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: x2t-out
+          key: x2t-wasm-${{ env.X2T_WASM_COMMIT }}-v1
+      - name: Free disk space (the build needs ~30 GB)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Build x2t (onlyoffice-x2t-wasm at the pinned commit)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git init -q x2t-src
+          git -C x2t-src remote add origin "$X2T_WASM_REPO"
+          git -C x2t-src fetch -q --depth 1 origin "$X2T_WASM_COMMIT"
+          git -C x2t-src checkout -q FETCH_HEAD
+          test "$(git -C x2t-src rev-parse HEAD)" = "$X2T_WASM_COMMIT"
+          cd x2t-src
+          DOCKER_BUILDKIT=1 docker build --progress=plain --target output -o ../x2t-out .
+      - name: Check
+        run: |
+          ls -l x2t-out
+          test -s x2t-out/x2t.js && test -s x2t-out/x2t.wasm
+          grep -q main1 x2t-out/x2t.js
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: x2t
+          path: |
+            x2t-out/x2t.js
+            x2t-out/x2t.wasm
+          if-no-files-found: error
+          retention-days: 7
+
+  fonts:
+    name: Font list and previews
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Read the pins
+        run: grep -E '^[A-Z0-9_]+=' UPSTREAM.env >> "$GITHUB_ENV"
+      - name: Generate with ONLYOFFICE's tools (core-fonts only, no system fonts)
+        run: |
+          set -euo pipefail
+          mkdir -p fonts-out
+          docker pull -q "$DOCUMENTSERVER_IMAGE"
+          docker run --rm --entrypoint /bin/bash -v "$PWD/fonts-out:/out" "$DOCUMENTSERVER_IMAGE" -c '
+            set -euo pipefail
+            DS=/var/www/onlyoffice/documentserver
+            BIN=$DS/server/FileConverter/bin
+            export LD_LIBRARY_PATH=$BIN:${LD_LIBRARY_PATH:-}
+            mkdir -p /out/sdkjs/common/Images /out/fonts
+            "$DS/server/tools/allfontsgen" \
+              --input="$DS/core-fonts" \
+              --allfonts-web=/out/sdkjs/common/AllFonts.js \
+              --allfonts="$BIN/AllFonts.js" \
+              --images=/out/sdkjs/common/Images \
+              --selection="$BIN/font_selection.bin" \
+              --output-web=/out/fonts \
+              --use-system=false \
+              --use-system-user-fonts=false
+            "$DS/server/tools/allthemesgen" --converter-dir="$BIN" --src="$DS/sdkjs/slide/themes" --output=/out/sdkjs/common/Images
+            "$DS/server/tools/allthemesgen" --converter-dir="$BIN" --src="$DS/sdkjs/slide/themes" --output=/out/sdkjs/common/Images --postfix=ios --params=280,224
+            "$DS/server/tools/allthemesgen" --converter-dir="$BIN" --src="$DS/sdkjs/slide/themes" --output=/out/sdkjs/common/Images --postfix=android --params=280,224
+            rm -f /out/fonts/*.gz /out/sdkjs/common/*.gz /out/sdkjs/common/Images/*.gz
+            chmod -R a+rX /out
+          '
+          ls -l fonts-out/sdkjs/common fonts-out/sdkjs/common/Images | head -40
+          echo "fonts: $(ls fonts-out/fonts | wc -l) files, $(du -sh fonts-out/fonts | cut -f1)"
+          test -s fonts-out/sdkjs/common/AllFonts.js
+          test "$(ls fonts-out/fonts | wc -l)" -ge 20
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fonts
+          path: fonts-out
+          if-no-files-found: error
+          retention-days: 7
+
+  editor:
+    name: Editors (web-apps + sdkjs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: hetu
+      - name: Read the pins
+        run: grep -E '^[A-Z0-9_]+=' hetu/UPSTREAM.env >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+      - name: Fetch sdkjs and web-apps at the pinned commits
+        run: |
+          set -euo pipefail
+          fetch() {
+            git init -q "src/$1"
+            git -C "src/$1" remote add origin "https://github.com/ONLYOFFICE/$1.git"
+            git -C "src/$1" fetch -q --depth 1 origin "$2"
+            git -C "src/$1" checkout -q FETCH_HEAD
+            test "$(git -C "src/$1" rev-parse HEAD)" = "$2"
+          }
+          fetch sdkjs "$SDKJS_COMMIT"
+          fetch web-apps "$WEBAPPS_COMMIT"
+      - name: Apply our patch
+        run: |
+          set -euo pipefail
+          for p in hetu/patches/sdkjs/*.patch; do git -C src/sdkjs apply --verbose "$GITHUB_WORKSPACE/$p"; done
+          if ls hetu/patches/web-apps/*.patch >/dev/null 2>&1; then
+            for p in hetu/patches/web-apps/*.patch; do git -C src/web-apps apply --verbose "$GITHUB_WORKSPACE/$p"; done
+          fi
+          git -C src/sdkjs diff --stat
+      - name: Build web-apps (ONLYOFFICE's Grunt build)
+        env:
+          NODE_ENV: production
+        run: |
+          set -euo pipefail
+          npm install -g grunt-cli
+          export PRODUCT_VERSION="$ONLYOFFICE_VERSION" BUILD_NUMBER="$ONLYOFFICE_BUILD"
+          (cd src/web-apps/translation && python3 merge_and_check.py)
+          cd src/web-apps/build
+          npm install --no-audit --no-fund
+          grunt --force
+      - name: Build sdkjs (ONLYOFFICE's Grunt build, ADVANCED)
+        run: |
+          set -euo pipefail
+          export PRODUCT_VERSION="$ONLYOFFICE_VERSION" BUILD_NUMBER="$ONLYOFFICE_BUILD"
+          cd src/sdkjs/build
+          npm install --no-audit --no-fund
+          grunt --beta=false --level=ADVANCED
+      - name: Check
+        run: |
+          set -euo pipefail
+          du -sh src/web-apps/deploy/web-apps src/sdkjs/deploy/sdkjs
+          for e in documenteditor spreadsheeteditor presentationeditor pdfeditor; do
+            test -s "src/web-apps/deploy/web-apps/apps/$e/main/index.html"
+          done
+          for e in word cell slide; do test -s "src/sdkjs/deploy/sdkjs/$e/sdk-all-min.js"; done
+          grep -l HetuOfficeSocketIO src/sdkjs/deploy/sdkjs/*/sdk-all*.js
+          mkdir -p notices/sdkjs notices/web-apps
+          cp src/sdkjs/3DPARTY.md notices/sdkjs/ && cp src/web-apps/3DPARTY.md notices/web-apps/
+          tar -C src/web-apps/deploy -cf parts.tar web-apps
+          tar -C src/sdkjs/deploy -rf parts.tar sdkjs
+          tar -rf parts.tar notices
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: editor
+          path: parts.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  site:
+    name: Site, artifact and release
+    needs: [x2t, fonts, editor]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Read the pins
+        run: grep -E '^[A-Z0-9_]+=' UPSTREAM.env >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: parts
+      - name: Assemble
+        run: |
+          set -euo pipefail
+          BUILD="${ONLYOFFICE_VERSION}.${ONLYOFFICE_BUILD}-hetu.${GITHUB_RUN_NUMBER}"
+          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
+          mkdir -p parts/editor-x && tar -C parts/editor-x -xf parts/editor/parts.tar
+          node tools/assemble.mjs \
+            --webapps parts/editor-x/web-apps --sdkjs parts/editor-x/sdkjs --fonts parts/fonts --x2t parts/x2t \
+            --upstream parts/editor-x/notices --out site --build "$BUILD" --changed "$(date -u '+%-d %b %Y')"
+          tar -C site -czf "hetu-office-editor-$BUILD.tar.gz" .
+          sha256sum "hetu-office-editor-$BUILD.tar.gz" > "hetu-office-editor-$BUILD.tar.gz.sha256"
+          cat "hetu-office-editor-$BUILD.tar.gz.sha256"
+          ls -l "hetu-office-editor-$BUILD.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hetu-office-editor-site
+          path: |
+            hetu-office-editor-${{ env.BUILD }}.tar.gz
+            hetu-office-editor-${{ env.BUILD }}.tar.gz.sha256
+          if-no-files-found: error
+      - name: Release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v$BUILD"
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "release $TAG exists"; exit 0; fi
+          {
+            echo "Hetu Office editor $BUILD, built by run ${GITHUB_RUN_ID} from commit ${GITHUB_SHA}."
+            echo
+            echo "Based on ONLYOFFICE ${ONLYOFFICE_VERSION} build ${ONLYOFFICE_BUILD} (Ascensio System SIA, GNU AGPL v3), changed by TRANSMONY Ltd. This is not the original ONLYOFFICE software. ONLYOFFICE is a trademark of Ascensio System SIA."
+            echo
+            echo "Upstream: sdkjs ${SDKJS_COMMIT}, web-apps ${WEBAPPS_COMMIT}, x2t-wasm ${X2T_WASM_COMMIT}, fonts from ${DOCUMENTSERVER_IMAGE}."
+            echo
+            echo "SHA-256: $(cut -d' ' -f1 "hetu-office-editor-$BUILD.tar.gz.sha256")"
+          } > notes.md
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Hetu Office editor $BUILD" --notes-file notes.md \
+            "hetu-office-editor-$BUILD.tar.gz" "hetu-office-editor-$BUILD.tar.gz.sha256"
