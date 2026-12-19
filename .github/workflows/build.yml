@@ -225,6 +225,15 @@ jobs:
           for e in word cell slide; do test -s "src/sdkjs/deploy/sdkjs/$e/sdk-all-min.js"; done
           grep -l HetuOfficeSocketIO src/sdkjs/deploy/sdkjs/*/sdk-all*.js
           grep -l HetuOfficeDownloadAs src/sdkjs/deploy/sdkjs/*/sdk-all*.js
+          # 19 Dec 2026 (patches/sdkjs/0003): every built file that has the document server's picture upload address
+          # must also have the Hetu guard, so a picture is never uploaded from the editor.
+          grep -l HetuOfficeUploadImages src/sdkjs/deploy/sdkjs/*/sdk-all*.js
+          for f in src/sdkjs/deploy/sdkjs/*/sdk-all*.js; do
+            if grep -qF '../../../../upload' "$f" && ! grep -qF HetuOfficeUploadImages "$f"; then
+              echo "::error::$f has the picture upload address without the Hetu guard (patches/sdkjs/0003)"
+              exit 1
+            fi
+          done
           for e in documenteditor spreadsheeteditor presentationeditor pdfeditor; do
             grep -rlq HetuOfficeDownloadAs "src/web-apps/deploy/web-apps/apps/$e/main/" # the Download as formats patch
           done

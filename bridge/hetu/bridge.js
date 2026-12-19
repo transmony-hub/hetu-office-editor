@@ -34,6 +34,11 @@
  *    window.parent.HetuOfficeSocketIO (below) instead of a network socket. It answers the editor the way a single-user
  *    server does (licence, auth, open, locks, save acknowledgements) and keeps nothing. The second change
  *    (patches/sdkjs/0002) sends "Download as" and "Print" to window.parent.HetuOfficeDownloadAs (below) instead.
+ *    The third (patches/sdkjs/0003, 19 Dec 2026) hands pictures from a file (Insert > Image > From file, drag and
+ *    drop, a picture fill) to window.parent.HetuOfficeUploadImages (below) instead of uploading them: they are kept
+ *    in this page, as pasted pictures are.
+ *    A "save" that comes while one is still running is answered at once with error { reason: 'busy' } (the first
+ *    save still answers "saved" when it is done).
  *
  * Rules (checked in review): no storage (localStorage, IndexedDB, Cache), no navigation, no network except the
  * editor's own files from this address.
@@ -438,7 +443,12 @@
 
   function onSave() {
     if (state !== 'open' || !kind || !kind.x2t) throw new Error('nothing to save');
-    if (saving) return; // the app waits for the answer of the first save
+    // A second save while the first is still converting (the app gave up waiting for the first one): answered at once,
+    // so the app does not wait its full time again for nothing (19 Dec 2026). The first save still answers "saved".
+    if (saving) {
+      post('error', { reason: 'busy' });
+      return;
+    }
     var api = editorApi();
     if (!api || typeof api.asc_nativeGetFile !== 'function') throw new Error('editor not ready');
     // A spreadsheet cell being typed in is finished first (as Enter would).
@@ -1031,6 +1041,62 @@
         });
       });
     }
+  };
+
+  // Pictures from a file (19 Dec 2026): Insert > Image > From file, drag and drop, a picture fill of a shape. The
+  // patched editor (patches/sdkjs/0003, UploadImageFiles) hands the File objects here instead of uploading them to
+  // the document server's address. They are kept like pasted pictures (above): the bytes in mediaFiles for x2t on
+  // save and export, a blob: address for the editor. Nothing is sent anywhere.
+  // done(list, reason): list = one { path: 'media/hetuN.ext', url: 'blob:...' } per file, in the same order (the
+  // editor adds them to the document's media, as with the upload server's answer); or null and a reason when none was
+  // kept: 'ext' (not a picture the editor takes), 'size' (over IMAGE_MAX), 'read' (could not be read, or no file open).
+  // Returns true: taken (done is always called later, once).
+  var IMAGE_EXTS = { png: 'png', jpg: 'jpg', jpeg: 'jpg', jpe: 'jpg', gif: 'gif', bmp: 'bmp', svg: 'svg',
+    tif: 'tiff', tiff: 'tiff', webp: 'webp' };
+  var IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/bmp': 'bmp',
+    'image/svg+xml': 'svg', 'image/tiff': 'tiff', 'image/webp': 'webp' };
+  var IMAGE_MAX = 25000000; // the editor's own limit for one picture (sdkjs c_oAscImageUploadProp.MaxFileSize)
+  window.HetuOfficeUploadImages = function (files, done) {
+    var answered = false;
+    var finish = function (list, reason) {
+      if (answered) return;
+      answered = true;
+      try { done(list, reason); } catch (e) { if (window.console) console.error('Hetu Office:', 'picture', e); }
+    };
+    // Answered later, never inside the editor's own call (as the upload server's answer comes).
+    var later = function (list, reason) { setTimeout(function () { finish(list, reason); }, 0); };
+    var picks = [];
+    try {
+      for (var i = 0; files && i < files.length; i++) {
+        var f = files[i];
+        var ext = f ? (IMAGE_EXTS[extOf(f.name)] || IMAGE_TYPES[String(f.type || '').toLowerCase()]) : null;
+        if (!f || typeof f.arrayBuffer !== 'function') { later(null, 'read'); return true; }
+        if (!ext) { later(null, 'ext'); return true; }
+        if (typeof f.size === 'number' && f.size > IMAGE_MAX) { later(null, 'size'); return true; }
+        picks.push({ file: f, ext: ext });
+      }
+    } catch (e) { later(null, 'read'); return true; }
+    if (state !== 'open' || !kind || kind.mode !== 'edit' || !picks.length) { later(null, 'read'); return true; }
+    var opened = editor;
+    Promise.all(picks.map(function (p) {
+      return Promise.resolve(p.file.arrayBuffer()).then(function (ab) {
+        var bytes = new Uint8Array(ab);
+        if (!bytes.length || bytes.length > IMAGE_MAX) throw new Error('picture size ' + bytes.length);
+        return bytes;
+      });
+    })).then(function (all) {
+      if (state !== 'open' || editor !== opened) return finish(null, 'read');
+      // Kept only when every picture was read, so a failed insert leaves nothing behind.
+      finish(all.map(function (bytes, k) {
+        var path = 'media/hetu' + (++server.imageN) + '.' + picks[k].ext;
+        mediaFiles[path] = bytes;
+        return { path: path, url: blobUrl(bytes, mimeOf(path)) };
+      }));
+    }, function (err) {
+      if (window.console) console.error('Hetu Office:', 'picture', err);
+      finish(null, 'read');
+    });
+    return true;
   };
 
   // The socket.io stand-in the patched editor asks for (getSocketIO in sdkjs common/editorscommon.js).
