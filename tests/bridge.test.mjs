@@ -2,7 +2,7 @@
 // Runs bridge/hetu/bridge.js in a small fake browser page (node:vm) with a fake editor and a fake x2t, and checks the
 // messages to and from the Hetu app: the origin checks, and (19 Dec 2026) requestSave, export / exported /
 // exportFailed for download, PDF, CSV and print, pictures from a file kept in the page (with the code of
-// patches/sdkjs/0003, and no network request), and a second save while one runs ("busy").
+// patches/sdkjs/0003, and no network request), and a second save while one runs (no answer of its own).
 //   node --test tests/
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -789,6 +789,11 @@ test('pictures from a file: a file that is not a picture, too big, unreadable, o
   assert.equal((await ed.upload([new File([PNG], 'virus.exe', { type: 'application/x-msdownload' })])).error, ERR.UplImageExt);
   const big = { name: 'huge.png', type: 'image/png', size: 25000001, arrayBuffer: async () => new ArrayBuffer(8) };
   assert.equal((await ed.upload([big])).error, ERR.UplImageSize);
+  // TIFF: the editor's file dialog takes it, but a browser cannot draw it (the document server would convert it).
+  assert.equal((await ed.upload([new File([PNG], 'scan.tif', { type: 'image/tiff' })])).error, ERR.UplImageExt);
+  assert.equal((await ed.upload([new File([PNG], 'scan.TIFF', { type: '' })])).error, ERR.UplImageExt);
+  assert.equal((await ed.upload([new File([PNG], 'scan', { type: 'image/tiff' })])).error, ERR.UplImageExt);
+  assert.equal((await ed.upload([new File([PNG], 'ok.png', { type: 'image/png' }), new File([PNG], 'b.tiff')])).error, ERR.UplImageExt);
   const broken = { name: 'b.png', type: 'image/png', size: 8, arrayBuffer: async () => { throw new Error('gone'); } };
   // One good and one unreadable picture: neither is kept.
   assert.equal((await ed.upload([new File([PNG], 'ok.png', { type: 'image/png' }), broken])).error, ERR.UplImageUrl);
@@ -805,19 +810,19 @@ test('pictures from a file: a file that is not a picture, too big, unreadable, o
   assert.deepEqual(ed.requests, []);
 });
 
-// ---- Save while a save runs (19 Dec 2026, audit M3) --------------------------------------------------------------
-test('a second save while the first is running is answered at once with error "busy"; the first still answers "saved"', async () => {
+// ---- Save while a save runs (19 Dec 2026, audit M3 left to the app) ------------------------------------------
+test('a second save while the first is running gets no answer of its own: exactly one "saved" follows', async () => {
   const t = setup();
   await t.open();
   t.sent.length = 0;
   t.fromApp({ hetuOffice: 1, type: 'save' });
   t.fromApp({ hetuOffice: 1, type: 'save' });
-  assert.deepEqual(t.sent.map((s) => plain(s.msg)), [{ hetuOffice: 1, type: 'error', reason: 'busy' }]);
-  assert.equal(t.sent[0].origin, APP);
+  await tick(5);
+  assert.deepEqual(t.sent, [], 'no immediate answer (an "error" would fail the app\'s waiting save)');
   await tick(400);
-  assert.deepEqual(t.types(), ['error', 'saved']);
+  assert.deepEqual(t.types(), ['saved']);
   // Once the first is done, a new save works again.
   t.fromApp({ hetuOffice: 1, type: 'save' });
   await tick(400);
-  assert.deepEqual(t.types(), ['error', 'saved', 'saved']);
+  assert.deepEqual(t.types(), ['saved', 'saved']);
 });

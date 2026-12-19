@@ -37,8 +37,6 @@
  *    The third (patches/sdkjs/0003, 19 Dec 2026) hands pictures from a file (Insert > Image > From file, drag and
  *    drop, a picture fill) to window.parent.HetuOfficeUploadImages (below) instead of uploading them: they are kept
  *    in this page, as pasted pictures are.
- *    A "save" that comes while one is still running is answered at once with error { reason: 'busy' } (the first
- *    save still answers "saved" when it is done).
  *
  * Rules (checked in review): no storage (localStorage, IndexedDB, Cache), no navigation, no network except the
  * editor's own files from this address.
@@ -443,12 +441,7 @@
 
   function onSave() {
     if (state !== 'open' || !kind || !kind.x2t) throw new Error('nothing to save');
-    // A second save while the first is still converting (the app gave up waiting for the first one): answered at once,
-    // so the app does not wait its full time again for nothing (19 Dec 2026). The first save still answers "saved".
-    if (saving) {
-      post('error', { reason: 'busy' });
-      return;
-    }
+    if (saving) return; // the app waits for the answer of the first save
     var api = editorApi();
     if (!api || typeof api.asc_nativeGetFile !== 'function') throw new Error('editor not ready');
     // A spreadsheet cell being typed in is finished first (as Enter would).
@@ -1049,12 +1042,13 @@
   // save and export, a blob: address for the editor. Nothing is sent anywhere.
   // done(list, reason): list = one { path: 'media/hetuN.ext', url: 'blob:...' } per file, in the same order (the
   // editor adds them to the document's media, as with the upload server's answer); or null and a reason when none was
-  // kept: 'ext' (not a picture the editor takes), 'size' (over IMAGE_MAX), 'read' (could not be read, or no file open).
+  // kept: 'ext' (not a picture the editor takes, or TIFF), 'size' (over IMAGE_MAX), 'read' (could not be read, or no
+  // file open). TIFF is refused: the document server converts it, but here it would stay a TIFF the browser cannot draw.
   // Returns true: taken (done is always called later, once).
   var IMAGE_EXTS = { png: 'png', jpg: 'jpg', jpeg: 'jpg', jpe: 'jpg', gif: 'gif', bmp: 'bmp', svg: 'svg',
-    tif: 'tiff', tiff: 'tiff', webp: 'webp' };
+    webp: 'webp' };
   var IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/bmp': 'bmp',
-    'image/svg+xml': 'svg', 'image/tiff': 'tiff', 'image/webp': 'webp' };
+    'image/svg+xml': 'svg', 'image/webp': 'webp' };
   var IMAGE_MAX = 25000000; // the editor's own limit for one picture (sdkjs c_oAscImageUploadProp.MaxFileSize)
   window.HetuOfficeUploadImages = function (files, done) {
     var answered = false;
@@ -1069,7 +1063,9 @@
     try {
       for (var i = 0; files && i < files.length; i++) {
         var f = files[i];
-        var ext = f ? (IMAGE_EXTS[extOf(f.name)] || IMAGE_TYPES[String(f.type || '').toLowerCase()]) : null;
+        var nameExt = f ? extOf(f.name) : '';
+        var ext = f && nameExt !== 'tif' && nameExt !== 'tiff'
+          ? (IMAGE_EXTS[nameExt] || IMAGE_TYPES[String(f.type || '').toLowerCase()]) : null;
         if (!f || typeof f.arrayBuffer !== 'function') { later(null, 'read'); return true; }
         if (!ext) { later(null, 'ext'); return true; }
         if (typeof f.size === 'number' && f.size > IMAGE_MAX) { later(null, 'size'); return true; }
