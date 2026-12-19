@@ -1,8 +1,8 @@
 diff --git a/common/apiBase.js b/common/apiBase.js
-index ff40323..60a19da 100644
+index ff40323..95ed7ee 100644
 --- a/common/apiBase.js
 +++ b/common/apiBase.js
-@@ -2602,6 +2602,63 @@
+@@ -2602,6 +2602,65 @@
  	baseEditorsApi.prototype._downloadAsUsingServer                        = function (actionType, options, oAdditionalData, dataContainer, downloadType)
  	{
  		var t = this;
@@ -49,7 +49,9 @@ index ff40323..60a19da 100644
 +				'nobase64'      : !!oAdditionalData['nobase64'],
 +				'isPrint'       : (c_oAscAsyncAction.Print === actionType || !!options.isPdfPrint),
 +				// the print panel's page range ("2-3", "1,4"; "all" or none: every page)
-+				'printPages'    : (oAdditionalData['jsonparams'] && typeof oAdditionalData['jsonparams']['printPages'] === 'string') ? oAdditionalData['jsonparams']['printPages'] : undefined
++				'printPages'    : (oAdditionalData['jsonparams'] && typeof oAdditionalData['jsonparams']['printPages'] === 'string') ? oAdditionalData['jsonparams']['printPages'] : undefined,
++				// set by the bridge on the options of a copy the Hetu app asked for (none: the person's own menu or keys)
++				'hetuSeq'       : (options && typeof options['hetuSeq'] === 'number') ? options['hetuSeq'] : undefined
 +			};
 +			try
 +			{

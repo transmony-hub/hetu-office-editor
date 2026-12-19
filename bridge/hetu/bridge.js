@@ -95,10 +95,12 @@
   var pdfBytes = null; // a PDF opened for viewing: exported / printed as it is
   var pendingExport = null; // { id, format, purpose, timer }: the app's export request until the editor hands it over
   var exporting = 0; // conversions running
-  // Requests already answered "busy" whose copy the editor may still hand over: that late copy is dropped, so the app
-  // never takes it for a download or print the person started (19 Dec 2026). { purpose, format, until }
-  var lateExports = [];
-  var LATE_WAIT = 300000;
+  // The app's export requests are numbered (exportSeq) and the number goes with the editor's options to
+  // HetuOfficeDownloadAs (patches/sdkjs/0002, hetuSeq). A copy whose request was already answered "busy" is dropped
+  // (busySeqs), so the app never takes it for a download or print the person started; a copy without a number is the
+  // person's own (menu, Ctrl+P) and is always handed over (19 Dec 2026).
+  var exportSeq = 0;
+  var busySeqs = {};
   var fontBytes = {}; // font file id -> bytes for x2t (public font files of this editor, kept until the page goes)
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -484,7 +486,7 @@
     state = 'closed';
     editorModified = false;
     endExport('closed');
-    lateExports = [];
+    busySeqs = {};
     pdfBytes = null;
     try { if (editor) editor.destroyEditor(); } catch (e) { /* ignore */ }
     editor = null;
@@ -524,9 +526,7 @@
     pendingExport = null;
     if (!p) return null;
     clearTimeout(p.timer);
-    if (reasonIfFailed === 'busy' || reasonIfFailed === 'convert') {
-      lateExports.push({ purpose: p.purpose, format: p.format, until: Date.now() + LATE_WAIT });
-    }
+    if (reasonIfFailed === 'busy') busySeqs[p.seq] = true;
     if (reasonIfFailed) {
       post('exportFailed', { id: p.id, purpose: p.purpose, format: p.format, reason: reasonIfFailed });
       return null;
@@ -552,11 +552,14 @@
     if (!w || !w.Asc || !api) return no('busy');
     // The editor ignores Download as / Print while it is busy with something else: say so at once.
     try { if (typeof api.isLongAction === 'function' && api.isLongAction()) return no('busy'); } catch (e) { /* ignore */ }
-    pendingExport = { id: id, format: format, purpose: purpose, timer: setTimeout(function () { endExport('busy'); }, EXPORT_WAIT) };
+    var seq = ++exportSeq;
+    pendingExport = { id: id, format: format, purpose: purpose, seq: seq,
+      timer: setTimeout(function () { endExport('busy'); }, EXPORT_WAIT) };
     try {
       // A spreadsheet cell being typed in is finished first (as Enter would).
       try { if (typeof api.asc_closeCellEditor === 'function') api.asc_closeCellEditor(); } catch (e) { /* ignore */ }
       var opts = new w.Asc.asc_CDownloadOptions(purpose === 'print' ? null : FORMATS[format].code);
+      opts['hetuSeq'] = seq;
       if (purpose === 'print') {
         api.asc_Print(opts);
       } else {
@@ -571,7 +574,7 @@
   }
 
   // The patched editor hands over "Download as" / "Print" here. req: { c, outputformat, title, codepage, delimiter,
-  // delimiterChar, nobase64, isPrint, printPages }; data: the editor's file (its own format) or, for PDF, its print
+  // delimiterChar, nobase64, isPrint, printPages, hetuSeq }; data: the editor's file (its own format) or, for PDF, its print
   // drawing.
   // Returns true (taken); done(true) when the copy went to the app, done(false) shows the editor's error message.
   window.HetuOfficeDownloadAs = function (req, data, done) {
@@ -580,20 +583,14 @@
     var format = null;
     for (var f in FORMATS) if (FORMATS[f].code === req.outputformat) format = f;
     var purpose = req.isPrint ? 'print' : 'download';
-    var matches = function (x) { return x.purpose === purpose && (purpose === 'print' || x.format === format); };
-    var p = pendingExport && matches(pendingExport) ? endExport(null) : null;
-    if (!p) {
-      var now = Date.now();
-      lateExports = lateExports.filter(function (x) { return x.until > now; });
-      for (var i = 0; i < lateExports.length; i++) {
-        if (matches(lateExports[i])) {
-          // The copy of a request already answered "busy": not handed to the app.
-          lateExports.splice(i, 1);
-          finish(true);
-          return true;
-        }
-      }
+    var seq = typeof req.hetuSeq === 'number' ? req.hetuSeq : 0;
+    if (seq && busySeqs[seq]) {
+      // The copy of an app request already answered "busy": not handed to the app.
+      delete busySeqs[seq];
+      finish(true);
+      return true;
     }
+    var p = seq && pendingExport && pendingExport.seq === seq ? endExport(null) : null;
     var job = { id: p ? p.id : '', purpose: purpose, format: format || String(req.outputformat) };
     var failed = function (reason, err) {
       if (err && window.console) console.error('Hetu Office:', 'export', err);

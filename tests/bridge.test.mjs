@@ -75,7 +75,8 @@ function setup({ fileName = 'report.docx', x2tFails = false, noFontList = false,
     },
     addEventListener(type, fn, capture) { frameListeners.push({ type, fn, capture: !!capture }); }
   };
-  // The patched editor: Download as / Print hand the file to window.HetuOfficeDownloadAs (patches/sdkjs/0002).
+  // The patched editor: Download as / Print hand the file to window.HetuOfficeDownloadAs (patches/sdkjs/0002), with
+  // the number the bridge put on the options (hetuSeq; none for the person's own menu or keys).
   const api = {
     lastDone: null,
     busy: false,
@@ -84,14 +85,14 @@ function setup({ fileName = 'report.docx', x2tFails = false, noFontList = false,
     asc_closeCellEditor() { editorCalls.push('closeCellEditor'); },
     asc_DownloadAs(opts) {
       editorCalls.push({ downloadAs: opts.fileType, advanced: opts.advancedOptions });
-      const req = { c: 'save', outputformat: opts.fileType, title: 'x', nobase64: true, isPrint: false };
+      const req = { c: 'save', outputformat: opts.fileType, title: 'x', nobase64: true, isPrint: false, hetuSeq: opts.hetuSeq };
       if (opts.advancedOptions) { req.codepage = opts.advancedOptions.codePage; req.delimiter = opts.advancedOptions.delimiter; }
       const data = opts.fileType === 0x0201 ? PRINT_DRAWING.slice() : new Uint8Array([1, 2, 3]);
       win.HetuOfficeDownloadAs(req, data, (ok) => { api.lastDone = ok; });
     },
-    asc_Print() {
+    asc_Print(opts) {
       editorCalls.push('print');
-      win.HetuOfficeDownloadAs({ c: 'save', outputformat: 0x0201, nobase64: true, isPrint: true },
+      win.HetuOfficeDownloadAs({ c: 'save', outputformat: 0x0201, nobase64: true, isPrint: true, hetuSeq: opts && opts.hetuSeq },
         new Uint8Array([7, 7]), (ok) => { api.lastDone = ok; });
     }
   };
@@ -591,19 +592,42 @@ test('an x2t that stopped (out of memory) is replaced: the next save works, with
   assert.equal(t.last('exported').msg.id, 'again');
 });
 
-test('a copy that comes after "busy" is dropped, never taken for the person\'s own download or print', async () => {
+test('a late copy of an app request answered "busy" is dropped; the person\'s own download right after is delivered', async () => {
   const t = setup({ exportWait: 20 });
   await t.open();
   let handOver = null;
-  t.api.asc_DownloadAs = (opts) => { handOver = () => t.win.HetuOfficeDownloadAs({ c: 'save', outputformat: opts.fileType, nobase64: true }, new Uint8Array([1]), () => {}); };
+  t.api.asc_DownloadAs = (opts) => {
+    assert.equal(typeof opts.hetuSeq, 'number', 'the app\'s request is numbered');
+    handOver = () => t.win.HetuOfficeDownloadAs({ c: 'save', outputformat: opts.fileType, nobase64: true, hetuSeq: opts.hetuSeq }, new Uint8Array([1]), () => {});
+  };
   t.fromApp({ hetuOffice: 1, type: 'export', id: 'slow', format: 'docx' });
   await tick(60);
   assert.equal(t.last('exportFailed').msg.reason, 'busy');
-  handOver(); // the editor finally hands the copy over
-  await tick(10);
-  assert.equal(t.last('exported'), undefined, 'the late copy is not sent');
-  // The person's own Download as afterwards still works.
-  t.win.HetuOfficeDownloadAs({ c: 'save', outputformat: 0x0041, nobase64: true }, new Uint8Array([1]), () => {});
+  // The person's own Download as of the same format right after: delivered.
+  const own = [];
+  t.win.HetuOfficeDownloadAs({ c: 'save', outputformat: 0x0041, nobase64: true }, new Uint8Array([1]), (ok) => own.push(ok));
   await tick(10);
   assert.equal(t.last('exported').msg.id, '');
+  assert.deepEqual(own, [true]);
+  const n = t.sent.filter((x) => x.msg.type === 'exported').length;
+  handOver(); // the editor finally hands the app's copy over
+  await tick(10);
+  assert.equal(t.sent.filter((x) => x.msg.type === 'exported').length, n, 'the late tagged copy is not sent');
+});
+
+test('a request that failed to start ("convert") records nothing: the next copies are delivered', async () => {
+  const t = setup();
+  await t.open();
+  const real = t.api.asc_DownloadAs;
+  t.api.asc_DownloadAs = () => { throw new Error('editor error'); };
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'x1', format: 'docx' });
+  await tick(5);
+  assert.equal(t.last('exportFailed').msg.reason, 'convert');
+  t.api.asc_DownloadAs = real;
+  t.win.HetuOfficeDownloadAs({ c: 'save', outputformat: 0x0041, nobase64: true }, new Uint8Array([1]), () => {});
+  await tick(10);
+  assert.equal(t.last('exported').msg.id, '', 'the person\'s own copy');
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'x2', format: 'docx' });
+  await tick(10);
+  assert.equal(t.last('exported').msg.id, 'x2');
 });
