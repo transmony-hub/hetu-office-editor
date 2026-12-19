@@ -683,12 +683,12 @@
       // italic file, face, bold file, face, bold italic file, face], ...];
       var files = JSON.parse(/window\["__fonts_files"\]\s*=\s*(\[[\s\S]*?\]);/.exec(text)[1]);
       var infos = JSON.parse(/window\["__fonts_infos"\]\s*=\s*(\[[\s\S]*?\]\s*\]);/.exec(text)[1]);
-      var table = {};
+      var table = Object.create(null);
       infos.forEach(function (info) {
         var ids = [];
         [1, 3, 5, 7].forEach(function (k) {
           var id = files[info[k]];
-          if (typeof id === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(id) && ids.indexOf(id) < 0) ids.push(id);
+          if (typeof id === 'string' && /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/.test(id) && ids.indexOf(id) < 0) ids.push(id);
         });
         if (typeof info[0] === 'string') table[info[0]] = ids;
       });
@@ -706,6 +706,8 @@
     } catch (e) { return new Uint8Array(0); }
   }
   // The font names in the drawing. A byte that only looks like the command gives a name not in the table: ignored.
+  // Not covered (rare): fonts embedded in the document (not in AllFonts.js) and the symbol fonts of form check boxes
+  // (written without the command); x2t then uses a fallback font for them.
   function drawingFontNames(b, table) {
     var names = [];
     for (var i = 0; i + 3 < b.length; i++) {
@@ -714,7 +716,7 @@
       if (n < 1 || n > 128 || i + 3 + 2 * n > b.length) continue;
       var s = '';
       for (var k = 0; k < n; k++) s += String.fromCharCode(b[i + 3 + 2 * k] | (b[i + 4 + 2 * k] << 8));
-      if (Object.prototype.hasOwnProperty.call(table, s) && names.indexOf(s) < 0) names.push(s);
+      if (table[s] && names.indexOf(s) < 0) names.push(s);
     }
     return names;
   }
@@ -725,7 +727,7 @@
         table[name].forEach(function (id) { if (ids.indexOf(id) < 0) ids.push(id); });
       });
       return ids;
-    }, function () { return []; }).then(fetchFonts);
+    }).then(fetchFonts); // no font list: the export fails ("convert") rather than giving a PDF without its text
   }
   function fetchFonts(ids) {
     return Promise.all(ids.map(function (id) {

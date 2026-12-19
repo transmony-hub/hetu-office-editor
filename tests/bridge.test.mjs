@@ -23,8 +23,8 @@ const PLAIN_FONT = Uint8Array.from({ length: 64 }, (_, i) => (i < 4 ? [0, 1, 0, 
 const SERVED_FONT = PLAIN_FONT.map((b, i) => (i < 32 ? b ^ FONT_KEY[i % 16] : b));
 // The editor's font list (sdkjs/common/AllFonts.js, as served): file ids, and per font name its files
 // (regular, italic, bold, bold italic; -1 = none).
-const ALL_FONTS_JS = '\uFEFFwindow["__all_fonts_js_version__"] = 2;\n\nwindow["__fonts_files"] = [\n"000",\n"001",\n"002"\n];\n' +
-  'window["__fonts_infos"] = [\n["Liberation Sans",1,0,-1,-1,1,0,-1,-1],\n["Other Font",2,0,-1,-1,-1,-1,-1,-1]\n];\n' +
+const ALL_FONTS_JS = '\uFEFFwindow["__all_fonts_js_version__"] = 2;\n\nwindow["__fonts_files"] = [\n"000",\n"001",\n"002",\n"003"\n];\n' +
+  'window["__fonts_infos"] = [\n["Liberation Sans",1,0,-1,-1,3,0,-1,-1],\n["Other Font",2,0,-1,-1,-1,-1,-1,-1]\n];\n' +
   'window["__fonts_ranges"] = [];\n';
 // A print drawing that names "Liberation Sans" (font name command 41, 16-bit length, UTF-16LE), then some drawing.
 const FONT_NAME = 'Liberation Sans';
@@ -51,7 +51,7 @@ function fakeFS() {
   };
 }
 
-function setup({ fileName = 'report.docx', x2tFails = false } = {}) {
+function setup({ fileName = 'report.docx', x2tFails = false, noFontList = false } = {}) {
   const sent = []; // messages to the app: { msg, origin, transfer }
   const listeners = { message: [] };
   const conversions = []; // x2t params.xml of each conversion
@@ -139,8 +139,8 @@ function setup({ fileName = 'report.docx', x2tFails = false } = {}) {
     fetch: async (url) => {
       const u = String(url);
       fetched.push(u);
-      if (u === EDITOR + '/v/b1/sdkjs/common/AllFonts.js') return { ok: true, text: async () => ALL_FONTS_JS };
-      if (u === EDITOR + '/v/b1/fonts/001') return { ok: true, arrayBuffer: async () => SERVED_FONT.slice().buffer };
+      if (u === EDITOR + '/v/b1/sdkjs/common/AllFonts.js' && !noFontList) return { ok: true, text: async () => ALL_FONTS_JS };
+      if (u === EDITOR + '/v/b1/fonts/001' || u === EDITOR + '/v/b1/fonts/003') return { ok: true, arrayBuffer: async () => SERVED_FONT.slice().buffer };
       return { ok: false, status: 404 };
     },
     URL,
@@ -276,9 +276,36 @@ test('export pdf: the print drawing goes to x2t with the fonts it names, unscram
   assert.match(xml, /<m_sFontDir>\/working\/fonts\/<\/m_sFontDir>/);
   assert.match(xml, /<m_bIsNoBase64>true<\/m_bIsNoBase64>/);
   assert.deepEqual([...t.fs.files.get('/working/fonts/001.ttf')], [...PLAIN_FONT]);
+  assert.deepEqual([...t.fs.files.get('/working/fonts/003.ttf')], [...PLAIN_FONT], 'the bold file of the font too');
   assert.ok(!t.fs.files.has('/working/fonts/002.ttf'), 'fonts the drawing does not name are not fetched');
   assert.ok(!t.fetched.includes(EDITOR + '/v/b1/fonts/002'));
   assert.ok(t.fetched.every((u) => u.startsWith(EDITOR + '/v/b1/')), 'only the editor\'s own files are fetched');
+});
+
+test('export pdf: a base64 drawing works too, and the font list is fetched once', async () => {
+  const t = setup();
+  await t.open();
+  const done = [];
+  const b64 = Buffer.from(PRINT_DRAWING).toString('base64');
+  t.win.HetuOfficeDownloadAs({ c: 'save', outputformat: 0x0201, nobase64: false, isPrint: false }, b64, (ok) => done.push(ok));
+  await tick(10);
+  assert.match(t.conversions.at(-1), /<m_bIsNoBase64>false<\/m_bIsNoBase64>/);
+  assert.ok(t.fs.files.has('/working/fonts/001.ttf'), 'font names found in the base64 drawing');
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'p2', format: 'pdf' });
+  await tick(10);
+  assert.deepEqual(done, [true]);
+  assert.equal(t.last('exported').msg.id, 'p2');
+  assert.equal(t.fetched.filter((u) => u.endsWith('/AllFonts.js')).length, 1);
+});
+
+test('export pdf: without the font list the export fails, never a PDF without its text', async () => {
+  const t = setup({ noFontList: true });
+  await t.open();
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'p3', format: 'pdf' });
+  await tick(10);
+  assert.deepEqual(plain(t.last('exportFailed').msg), { hetuOffice: 1, type: 'exportFailed', id: 'p3', purpose: 'download', format: 'pdf', reason: 'convert' });
+  assert.equal(t.last('exported'), undefined);
+  assert.equal(t.api.lastDone, false, 'the editor is told it failed');
 });
 
 test('export csv: only for spreadsheets, UTF-8 and comma', async () => {
