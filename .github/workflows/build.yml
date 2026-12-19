@@ -40,6 +40,15 @@ jobs:
           git -C sdkjs fetch -q --depth 1 origin "$SDKJS_COMMIT"
           git -C sdkjs checkout -q FETCH_HEAD
           for p in patches/sdkjs/*.patch; do git -C sdkjs apply --check --verbose "$GITHUB_WORKSPACE/$p"; done
+      - name: Our x2t patch applies to the pinned x2t (only the file it changes, stored as upstream has it)
+        run: |
+          set -euo pipefail
+          X2T_WASM_COMMIT=$(grep '^X2T_WASM_COMMIT=' UPSTREAM.env | cut -d= -f2)
+          mkdir -p x2t-check/core/UnicodeConverter
+          curl -fsSL -o x2t-check/core/UnicodeConverter/UnicodeConverter.cpp \
+            "https://raw.githubusercontent.com/cryptpad/onlyoffice-x2t-wasm/$X2T_WASM_COMMIT/core/UnicodeConverter/UnicodeConverter.cpp"
+          git -C x2t-check init -q
+          for p in patches/x2t/*.patch; do git -C x2t-check apply --check --verbose "$GITHUB_WORKSPACE/$p"; done
 
   x2t:
     name: Converter x2t (WebAssembly)
