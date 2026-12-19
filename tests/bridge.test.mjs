@@ -72,6 +72,8 @@ function setup({ fileName = 'report.docx', x2tFails = false } = {}) {
   // The patched editor: Download as / Print hand the file to window.HetuOfficeDownloadAs (patches/sdkjs/0002).
   const api = {
     lastDone: null,
+    busy: false,
+    isLongAction() { return api.busy; },
     asc_nativeGetFile: () => 'DOCY;v5;0;',
     asc_closeCellEditor() { editorCalls.push('closeCellEditor'); },
     asc_DownloadAs(opts) {
@@ -162,7 +164,7 @@ function setup({ fileName = 'report.docx', x2tFails = false } = {}) {
   }
   function key(target, init) {
     const e = {
-      key: init.key, keyCode: init.keyCode || 0, ctrlKey: !!init.ctrl, metaKey: !!init.meta, shiftKey: !!init.shift,
+      key: init.key, code: init.code || '', keyCode: init.keyCode || 0, ctrlKey: !!init.ctrl, metaKey: !!init.meta, shiftKey: !!init.shift,
       altKey: false, repeat: false, defaultPrevented: !!init.prevented, stopped: false,
       preventDefault() { this.defaultPrevented = true; },
       stopImmediatePropagation() { this.stopped = true; }
@@ -410,4 +412,50 @@ test('F5 / Ctrl+R the editor did not use are blocked (they would reload the page
   assert.equal(t.key('frame', { key: 'r', keyCode: 82, ctrl: true }).defaultPrevented, true);
   assert.equal(t.key('frame', { key: 'r', keyCode: 82 }).defaultPrevented, false, 'typing r is untouched');
   assert.equal(t.key('frame', { key: 'b', keyCode: 66, ctrl: true }).defaultPrevented, false, 'other keys are the editor\'s');
+});
+
+test('keys work on any keyboard layout (Russian, Arabic, Hindi letters in e.key)', async () => {
+  const t = setup();
+  await t.open();
+  t.sent.length = 0;
+  const e = t.key('frame', { key: 'ы', code: 'KeyS', keyCode: 83, ctrl: true });
+  assert.equal(e.defaultPrevented, true);
+  assert.deepEqual(t.types(), ['requestSave']);
+  assert.equal(t.key('frame', { key: 'к', code: 'KeyR', keyCode: 82, ctrl: true }).defaultPrevented, true, 'no reload');
+  assert.equal(t.key('frame', { key: 'ы', code: 'KeyS', keyCode: 83 }).defaultPrevented, false, 'typing is untouched');
+  // AZERTY: the letter wins over the physical key.
+  assert.equal(t.key('frame', { key: 'a', code: 'KeyQ', keyCode: 65, ctrl: true }).defaultPrevented, false);
+});
+
+test('export while the editor is busy, or closed while waiting: answered at once', async () => {
+  const t = setup();
+  await t.open();
+  t.api.busy = true;
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'b1', format: 'pdf' });
+  assert.equal(t.last('exportFailed').msg.reason, 'busy');
+  assert.equal(t.editorCalls.filter((c) => c.downloadAs).length, 0);
+  t.api.busy = false;
+  t.api.asc_DownloadAs = () => {}; // the editor takes the request but has not handed it over yet
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'b2', format: 'pdf' });
+  t.fromApp({ hetuOffice: 1, type: 'close' });
+  assert.deepEqual(plain(t.last('exportFailed').msg), { hetuOffice: 1, type: 'exportFailed', id: 'b2', purpose: 'download', format: 'pdf', reason: 'closed' });
+});
+
+test('a PDF opened for viewing: the viewer\'s own Download hands the file to the app', async () => {
+  const t = setup({ fileName: 'scan.pdf' });
+  t.fromApp({ hetuOffice: 1, type: 'open', name: 'scan.pdf', bytes: new Uint8Array([37, 80, 68, 70]).buffer });
+  await tick(5);
+  t.config.events.onDocumentReady();
+  // The viewer asks the (stand-in) server for the original file.
+  const socket = t.win.HetuOfficeSocketIO();
+  const got = [];
+  socket.on('message', (m) => got.push(m));
+  await tick(5);
+  socket.emit('message', { type: 'openDocument', message: { c: 'pathurl', data: 'origin.pdf' } });
+  await tick(5);
+  const m = t.last('exported');
+  assert.equal(m.msg.id, '');
+  assert.equal(m.msg.purpose, 'download');
+  assert.deepEqual([...new Uint8Array(m.msg.bytes)], [37, 80, 68, 70]);
+  assert.ok(!got.some((x) => x.type === 'documentOpen' && x.data && x.data.type === 'pathurl'), 'no answer to the viewer');
 });

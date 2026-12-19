@@ -67,6 +67,7 @@
   var EXPORTS = { docx: ['docx', 'pdf'], xlsx: ['xlsx', 'pdf', 'csv'], pptx: ['pptx', 'pdf'], pdf: ['pdf'] };
   var CANVAS_PDF = 0x2004; // x2t: the editor's print drawing (AVS_OFFICESTUDIO_FILE_CANVAS_PDF)
   var EXPORT_WAIT = 60000; // an export the editor did not start within this time is answered "busy"
+  var CONVERT_WAIT = 120000; // a conversion not finished within this time is answered "convert" (editor unblocked)
   var LANGS = ['en', 'ar', 'de', 'es', 'fr', 'hi', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'ru', 'tr', 'uk', 'zh'];
 
   // Where this script is served from (v/<build>/hetu/bridge.js): x2t and the editor files are beside it.
@@ -178,6 +179,7 @@
       var mod = window.Module = {};
       mod['print'] = function () {};
       mod['printErr'] = function () {};
+      mod['onAbort'] = function (what) { reject(new Error('x2t stopped: ' + what)); };
       mod['onRuntimeInitialized'] = function () {
         try {
           var fs = window.Module['FS'];
@@ -465,7 +467,7 @@
   function onClose() {
     state = 'closed';
     editorModified = false;
-    endExport(null);
+    endExport('closed');
     pdfBytes = null;
     try { if (editor) editor.destroyEditor(); } catch (e) { /* ignore */ }
     editor = null;
@@ -528,6 +530,8 @@
     var w = frameWindow();
     var api = editorApi();
     if (!w || !w.Asc || !api) return no('busy');
+    // The editor ignores Download as / Print while it is busy with something else: say so at once.
+    try { if (typeof api.isLongAction === 'function' && api.isLongAction()) return no('busy'); } catch (e) { /* ignore */ }
     pendingExport = { id: id, format: format, purpose: purpose, timer: setTimeout(function () { endExport('busy'); }, EXPORT_WAIT) };
     try {
       // A spreadsheet cell being typed in is finished first (as Enter would).
@@ -569,12 +573,25 @@
     if (!kind.x2t) { deliver(job, pdfBytes.slice()); finish(true); return true; }
     if (data === null || data === undefined || !data.length) { failed('convert'); return true; }
     exporting += 1;
+    var over = false;
+    var timer = setTimeout(function () {
+      if (over) return;
+      over = true;
+      exporting -= 1;
+      failed('convert', new Error('conversion took too long'));
+    }, CONVERT_WAIT);
     convertCopy(format, req, data).then(function (bytes) {
+      if (over) return;
       deliver(job, bytes);
       finish(true);
     }, function (err) {
-      failed('convert', err);
-    }).then(function () { exporting -= 1; });
+      if (!over) failed('convert', err);
+    }).then(function () {
+      if (over) return;
+      over = true;
+      clearTimeout(timer);
+      exporting -= 1;
+    });
     return true;
   };
 
@@ -681,9 +698,12 @@
   // the editor took it does the bridge start the print itself. F5 and Ctrl+R the editor does not use are blocked (they
   // would reload the page). The other Office keys are the editor's own (docs/SHORTCUTS.md).
   var lastSaveKey = 0;
+  // The letter of the key, on any keyboard layout: e.key when it is a Latin letter (QWERTY, AZERTY ...), otherwise
+  // the physical key (Russian, Arabic, Hindi layouts give another letter in e.key).
   function isKey(e, letter, code) {
     var k = String(e.key || '').toLowerCase();
-    return k === letter || (!k && e.keyCode === code) || (k.length !== 1 && e.keyCode === code);
+    if (/^[a-z]$/.test(k)) return k === letter;
+    return e.code === 'Key' + letter.toUpperCase() || e.keyCode === code;
   }
   function onKeyFirst(e) {
     if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || !isKey(e, 's', 83)) return;
@@ -863,8 +883,15 @@
     openDocument: function (message) {
       if (!message) return;
       var self = this;
+      if (message.c === 'pathurl' && pdfBytes && state === 'open') {
+        // A PDF opened for viewing, File > Download: the file itself goes to the app (as "exported"); the editor gets
+        // no answer, so it neither downloads nor shows an error (it started no action for this).
+        deliver({ id: '', purpose: 'download', format: 'pdf' }, pdfBytes.slice());
+        return;
+      }
       if (message.c !== 'imgurls') {
-        // Download-as, print, passwords etc. need the real server: answered "not possible" so the editor goes on.
+        // Other server requests (passwords, reopen, ...) need the real server: answered "not possible" so the editor
+        // goes on. Download as and Print do not come here (patches/sdkjs/0002, HetuOfficeDownloadAs).
         this.send({ type: 'documentOpen', data: { type: String(message.c || ''), status: 'err', data: '-1' } });
         return;
       }

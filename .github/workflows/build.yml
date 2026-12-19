@@ -212,12 +212,10 @@ jobs:
           retention-days: 7
 
   site:
-    name: Site, artifact and release
+    name: Site and artifact
     needs: [tests, x2t, fonts, editor]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Read the pins
@@ -245,8 +243,31 @@ jobs:
             hetu-office-editor-${{ env.BUILD }}.tar.gz
             hetu-office-editor-${{ env.BUILD }}.tar.gz.sha256
           if-no-files-found: error
+
+  # 19 Dec 2026: the release is its own job, the only one that may write to the repo, and never on a pull request.
+  release:
+    name: Release
+    needs: [site]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Read the pins
+        run: |
+          set -euo pipefail
+          grep -E '^[A-Z0-9_]+=' UPSTREAM.env >> "$GITHUB_ENV"
+          V=$(grep '^ONLYOFFICE_VERSION=' UPSTREAM.env | cut -d= -f2)
+          B=$(grep '^ONLYOFFICE_BUILD=' UPSTREAM.env | cut -d= -f2)
+          echo "BUILD=${V}.${B}-hetu.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hetu-office-editor-site
+      - name: Check the artifact
+        run: sha256sum -c "hetu-office-editor-$BUILD.tar.gz.sha256"
       - name: Release
-        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
