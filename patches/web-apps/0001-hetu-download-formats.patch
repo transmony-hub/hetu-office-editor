@@ -1,0 +1,136 @@
+diff --git a/apps/documenteditor/main/app/view/FileMenuPanels.js b/apps/documenteditor/main/app/view/FileMenuPanels.js
+index c5cd20c3..f1c27488 100644
+--- a/apps/documenteditor/main/app/view/FileMenuPanels.js
++++ b/apps/documenteditor/main/app/view/FileMenuPanels.js
+@@ -119,6 +119,14 @@ define([], function () {
+                 ]];
+             }
+ 
++            // Hetu Office (changed by TRANSMONY Ltd., 19 Dec 2026): inside Hetu, only the formats its bridge makes in the
++            // browser are offered (the file's own type, PDF); the others need a document server.
++            var hetuOffice = false;
++            try { hetuOffice = window.parent !== window && typeof window.parent.HetuOfficeDownloadAs === 'function'; } catch (e) {}
++            if (hetuOffice) {
++                var hetuKeep = [Asc.c_oAscFileType.DOCX, Asc.c_oAscFileType.PDF];
++                this.formats = [_.filter(_.flatten(this.formats, true), function (f) { return _.indexOf(hetuKeep, f.type) >= 0; })];
++            }
+             this.$el.html(this.template({rows:this.formats,
+                 fileType: (this.fileType || 'docx').toLowerCase(),
+                 header: /*this.textDownloadAs*/ Common.Locale.get('btnDownloadCaption', {name:'DE.Views.FileMenu', default:this.textDownloadAs})}));
+@@ -242,6 +250,14 @@ define([], function () {
+                 ]];
+             }
+ 
++            // Hetu Office (changed by TRANSMONY Ltd., 19 Dec 2026): inside Hetu, only the formats its bridge makes in the
++            // browser are offered (the file's own type, PDF); the others need a document server.
++            var hetuOffice = false;
++            try { hetuOffice = window.parent !== window && typeof window.parent.HetuOfficeDownloadAs === 'function'; } catch (e) {}
++            if (hetuOffice) {
++                var hetuKeep = [Asc.c_oAscFileType.DOCX, Asc.c_oAscFileType.PDF];
++                this.formats = [_.filter(_.flatten(this.formats, true), function (f) { return _.indexOf(hetuKeep, f.type) >= 0; })];
++            }
+             this.$el.html(this.template({rows:this.formats,
+                 fileType: (this.fileType || 'docx').toLowerCase(),
+                 header: /*this.textSaveCopyAs*/ Common.Locale.get('btnSaveCopyAsCaption', {name:'DE.Views.FileMenu', default:this.textSaveCopyAs})}));
+diff --git a/apps/pdfeditor/main/app/view/FileMenuPanels.js b/apps/pdfeditor/main/app/view/FileMenuPanels.js
+index 28adf7b7..42befe13 100644
+--- a/apps/pdfeditor/main/app/view/FileMenuPanels.js
++++ b/apps/pdfeditor/main/app/view/FileMenuPanels.js
+@@ -113,6 +113,14 @@ define([], function () {
+                 ]];
+             }
+ 
++            // Hetu Office (changed by TRANSMONY Ltd., 19 Dec 2026): inside Hetu, only the formats its bridge makes in the
++            // browser are offered (the file's own type, PDF, the original PDF); the others need a document server.
++            var hetuOffice = false;
++            try { hetuOffice = window.parent !== window && typeof window.parent.HetuOfficeDownloadAs === 'function'; } catch (e) {}
++            if (hetuOffice) {
++                var hetuKeep = ['', Asc.c_oAscFileType.PDF];
++                this.formats = [_.filter(_.flatten(this.formats, true), function (f) { return _.indexOf(hetuKeep, f.type) >= 0; })];
++            }
+             this.$el.html(this.template({rows:this.formats,
+                 fileType: (this.fileType || 'docx').toLowerCase(),
+                 header: /*this.textDownloadAs*/ Common.Locale.get('btnDownloadCaption', {name:'PDFE.Views.FileMenu', default:this.textDownloadAs})}));
+@@ -231,6 +239,14 @@ define([], function () {
+                 ]];
+             }
+ 
++            // Hetu Office (changed by TRANSMONY Ltd., 19 Dec 2026): inside Hetu, only the formats its bridge makes in the
++            // browser are offered (the file's own type, PDF, the original PDF); the others need a document server.
++            var hetuOffice = false;
++            try { hetuOffice = window.parent !== window && typeof window.parent.HetuOfficeDownloadAs === 'function'; } catch (e) {}
++            if (hetuOffice) {
++                var hetuKeep = ['', Asc.c_oAscFileType.PDF];
++                this.formats = [_.filter(_.flatten(this.formats, true), function (f) { return _.indexOf(hetuKeep, f.type) >= 0; })];
++            }
+             this.$el.html(this.template({rows:this.formats,
+                 fileType: (this.fileType || 'docx').toLowerCase(),
+                 header: /*this.textSaveCopyAs*/ Common.Locale.get('btnSaveCopyAsCaption', {name:'PDFE.Views.FileMenu', default:this.textSaveCopyAs})}));
+diff --git a/apps/presentationeditor/main/app/view/FileMenuPanels.js b/apps/presentationeditor/main/app/view/FileMenuPanels.js
+index 3a27ff8d..1481c311 100644
+--- a/apps/presentationeditor/main/app/view/FileMenuPanels.js
++++ b/apps/presentationeditor/main/app/view/FileMenuPanels.js
+@@ -99,6 +99,14 @@ define([], function () {
+         },
+ 
+         render: function() {
++            // Hetu Office (changed by TRANSMONY Ltd., 19 Dec 2026): inside Hetu, only the formats its bridge makes in the
++            // browser are offered (the file's own type, PDF); the others need a document server.
++            var hetuOffice = false;
++            try { hetuOffice = window.parent !== window && typeof window.parent.HetuOfficeDownloadAs === 'function'; } catch (e) {}
++            if (hetuOffice) {
++                var hetuKeep = [Asc.c_oAscFileType.PPTX, Asc.c_oAscFileType.PDF];
++                this.formats = [_.filter(_.flatten(this.formats, true), function (f) { return _.indexOf(hetuKeep, f.type) >= 0; })];
++            }
+             this.$el.html(this.template({rows:this.formats,
+                 fileType: (this.fileType || 'pptx').toLowerCase(),
+                 header: /*this.textDownloadAs*/ Common.Locale.get('btnDownloadCaption', {name:'PE.Views.FileMenu', default:this.textDownloadAs})}));
+@@ -200,6 +208,14 @@ define([], function () {
+         },
+ 
+         render: function() {
++            // Hetu Office (changed by TRANSMONY Ltd., 19 Dec 2026): inside Hetu, only the formats its bridge makes in the
++            // browser are offered (the file's own type, PDF); the others need a document server.
++            var hetuOffice = false;
++            try { hetuOffice = window.parent !== window && typeof window.parent.HetuOfficeDownloadAs === 'function'; } catch (e) {}
++            if (hetuOffice) {
++                var hetuKeep = [Asc.c_oAscFileType.PPTX, Asc.c_oAscFileType.PDF];
++                this.formats = [_.filter(_.flatten(this.formats, true), function (f) { return _.indexOf(hetuKeep, f.type) >= 0; })];
++            }
+             this.$el.html(this.template({rows:this.formats,
+                 fileType: (this.fileType || 'pptx').toLowerCase(),
+                 header: /*this.textSaveCopyAs*/ Common.Locale.get('btnSaveCopyAsCaption', {name:'PE.Views.FileMenu', default:this.textSaveCopyAs})}));
+diff --git a/apps/spreadsheeteditor/main/app/view/FileMenuPanels.js b/apps/spreadsheeteditor/main/app/view/FileMenuPanels.js
+index d3872643..36714431 100644
+--- a/apps/spreadsheeteditor/main/app/view/FileMenuPanels.js
++++ b/apps/spreadsheeteditor/main/app/view/FileMenuPanels.js
+@@ -91,6 +91,14 @@ define([], function () {
+         },
+ 
+         render: function() {
++            // Hetu Office (changed by TRANSMONY Ltd., 19 Dec 2026): inside Hetu, only the formats its bridge makes in the
++            // browser are offered (the file's own type, PDF, CSV); the others need a document server.
++            var hetuOffice = false;
++            try { hetuOffice = window.parent !== window && typeof window.parent.HetuOfficeDownloadAs === 'function'; } catch (e) {}
++            if (hetuOffice) {
++                var hetuKeep = [Asc.c_oAscFileType.XLSX, Asc.c_oAscFileType.CSV, Asc.c_oAscFileType.PDF];
++                this.formats = [_.filter(_.flatten(this.formats, true), function (f) { return _.indexOf(hetuKeep, f.type) >= 0; })];
++            }
+             this.$el.html(this.template({rows:this.formats,
+                 fileType: (this.fileType || 'xlsx').toLowerCase(),
+                 header: /*this.textDownloadAs*/ Common.Locale.get('btnDownloadCaption', {name:'SSE.Views.FileMenu', default:this.textDownloadAs})}));
+@@ -193,6 +201,14 @@ define([], function () {
+         },
+ 
+         render: function() {
++            // Hetu Office (changed by TRANSMONY Ltd., 19 Dec 2026): inside Hetu, only the formats its bridge makes in the
++            // browser are offered (the file's own type, PDF, CSV); the others need a document server.
++            var hetuOffice = false;
++            try { hetuOffice = window.parent !== window && typeof window.parent.HetuOfficeDownloadAs === 'function'; } catch (e) {}
++            if (hetuOffice) {
++                var hetuKeep = [Asc.c_oAscFileType.XLSX, Asc.c_oAscFileType.CSV, Asc.c_oAscFileType.PDF];
++                this.formats = [_.filter(_.flatten(this.formats, true), function (f) { return _.indexOf(hetuKeep, f.type) >= 0; })];
++            }
+             this.$el.html(this.template({rows:this.formats,
+                 fileType: (this.fileType || 'xlsx').toLowerCase(),
+                 header: /*this.textSaveCopyAs*/ Common.Locale.get('btnSaveCopyAsCaption', {name:'SSE.Views.FileMenu', default:this.textSaveCopyAs})}));

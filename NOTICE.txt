@@ -18,6 +18,9 @@ What TRANSMONY Ltd. changed (latest change: 19 December 2026):
   - sdkjs, common/apiBase.js, function _downloadAsUsingServer (19 December 2026): when the page that holds the editor
     offers a local converter (window.parent.HetuOfficeDownloadAs), "Download as" and "Print" are converted there,
     in the browser, instead of by a document server (patches/sdkjs/0002-hetu-local-download-print.patch).
+  - web-apps, apps/{documenteditor,spreadsheeteditor,presentationeditor,pdfeditor}/main/app/view/FileMenuPanels.js
+    (19 December 2026): inside Hetu, File > Download as offers only the formats the bridge makes
+    (patches/web-apps/0001-hetu-download-formats.patch).
   - x2t (ONLYOFFICE core), core/UnicodeConverter/UnicodeConverter.cpp, CUnicodeConverter_Private::fromUnicode
     (19 December 2026): when ICU cannot convert, UTF-8 and UTF-16 text is written correctly instead of each
     character being cut to one byte (patches/x2t/0001-hetu-utf-csv.patch).

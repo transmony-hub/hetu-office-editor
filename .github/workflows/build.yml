@@ -40,6 +40,16 @@ jobs:
           git -C sdkjs fetch -q --depth 1 origin "$SDKJS_COMMIT"
           git -C sdkjs checkout -q FETCH_HEAD
           for p in patches/sdkjs/*.patch; do git -C sdkjs apply --check --verbose "$GITHUB_WORKSPACE/$p"; done
+      - name: Our web-apps patch applies to the pinned web-apps (only the files it changes)
+        run: |
+          set -euo pipefail
+          WEBAPPS_COMMIT=$(grep '^WEBAPPS_COMMIT=' UPSTREAM.env | cut -d= -f2)
+          for f in $(grep -h '^+++ b/' patches/web-apps/*.patch | cut -c7- | sort -u); do
+            mkdir -p "web-apps-check/$(dirname "$f")"
+            curl -fsSL -o "web-apps-check/$f" "https://raw.githubusercontent.com/ONLYOFFICE/web-apps/$WEBAPPS_COMMIT/$f"
+          done
+          git -C web-apps-check init -q
+          for p in patches/web-apps/*.patch; do git -C web-apps-check apply --check --verbose "$GITHUB_WORKSPACE/$p"; done
       - name: Our x2t patch applies to the pinned x2t (only the file it changes, stored as upstream has it)
         run: |
           set -euo pipefail
@@ -178,7 +188,7 @@ jobs:
           }
           fetch sdkjs "$SDKJS_COMMIT"
           fetch web-apps "$WEBAPPS_COMMIT"
-      - name: Apply our patch
+      - name: Apply our patches
         run: |
           set -euo pipefail
           for p in hetu/patches/sdkjs/*.patch; do git -C src/sdkjs apply --verbose "$GITHUB_WORKSPACE/$p"; done
@@ -215,6 +225,9 @@ jobs:
           for e in word cell slide; do test -s "src/sdkjs/deploy/sdkjs/$e/sdk-all-min.js"; done
           grep -l HetuOfficeSocketIO src/sdkjs/deploy/sdkjs/*/sdk-all*.js
           grep -l HetuOfficeDownloadAs src/sdkjs/deploy/sdkjs/*/sdk-all*.js
+          for e in documenteditor spreadsheeteditor presentationeditor pdfeditor; do
+            grep -rlq HetuOfficeDownloadAs "src/web-apps/deploy/web-apps/apps/$e/main/" # the Download as formats patch
+          done
           mkdir -p notices/sdkjs notices/web-apps
           cp src/sdkjs/3DPARTY.md notices/sdkjs/ && cp src/web-apps/3DPARTY.md notices/web-apps/
           tar -C src/web-apps/deploy -cf parts.tar web-apps

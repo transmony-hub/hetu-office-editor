@@ -90,11 +90,15 @@
   // edits made after it.
   var editorModified = false;
   var saving = false;
-  var mediaFiles = {}; // 'media/x.png' -> bytes written into x2t for the save (pasted images)
+  var mediaFiles = {}; // 'media/x.png' -> bytes written into x2t for save and export (the file's and pasted pictures)
   var docName = ''; // the name the file was opened with
   var pdfBytes = null; // a PDF opened for viewing: exported / printed as it is
   var pendingExport = null; // { id, format, purpose, timer }: the app's export request until the editor hands it over
   var exporting = 0; // conversions running
+  // Requests already answered "busy" whose copy the editor may still hand over: that late copy is dropped, so the app
+  // never takes it for a download or print the person started (19 Dec 2026). { purpose, format, until }
+  var lateExports = [];
+  var LATE_WAIT = 300000;
   var fontBytes = {}; // font file id -> bytes for x2t (public font files of this editor, kept until the page goes)
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -175,11 +179,16 @@
   var x2tPromise = null;
   function loadX2t() {
     if (x2tPromise) return x2tPromise;
-    x2tPromise = new Promise(function (resolve, reject) {
+    var started = new Promise(function (resolve, reject) {
       var mod = window.Module = {};
       mod['print'] = function () {};
       mod['printErr'] = function () {};
-      mod['onAbort'] = function (what) { reject(new Error('x2t stopped: ' + what)); };
+      mod['onAbort'] = function (what) {
+        // A stopped x2t (e.g. out of memory on a large file) cannot be used again: the next open, save or export
+        // starts a fresh one (19 Dec 2026). The open file's pictures are kept in mediaFiles for it.
+        if (x2tPromise === started) x2tPromise = null;
+        reject(new Error('x2t stopped: ' + what));
+      };
       mod['onRuntimeInitialized'] = function () {
         try {
           var fs = window.Module['FS'];
@@ -195,7 +204,9 @@
       s.onerror = function () { reject(new Error('x2t not loaded')); };
       document.head.appendChild(s);
     });
-    return x2tPromise;
+    x2tPromise = started;
+    started.catch(function () { if (x2tPromise === started) x2tPromise = null; });
+    return started;
   }
 
   function x2tClear(x2t) {
@@ -280,7 +291,9 @@
       try { media = fs.readdir('/working/media'); } catch (e) { media = []; }
       media.forEach(function (m) {
         if (m === '.' || m === '..') return;
-        urls['media/' + m] = blobUrl(fs.readFile('/working/media/' + m), mimeOf(m));
+        var pic = fs.readFile('/working/media/' + m);
+        mediaFiles['media/' + m] = pic; // kept: a fresh x2t (after one stopped) needs them for the next save
+        urls['media/' + m] = blobUrl(pic, mimeOf(m));
       });
       try { fs.unlink('/working/Editor.bin'); } catch (e) { /* ignore */ }
       return urls;
@@ -471,6 +484,7 @@
     state = 'closed';
     editorModified = false;
     endExport('closed');
+    lateExports = [];
     pdfBytes = null;
     try { if (editor) editor.destroyEditor(); } catch (e) { /* ignore */ }
     editor = null;
@@ -510,6 +524,9 @@
     pendingExport = null;
     if (!p) return null;
     clearTimeout(p.timer);
+    if (reasonIfFailed === 'busy' || reasonIfFailed === 'convert') {
+      lateExports.push({ purpose: p.purpose, format: p.format, until: Date.now() + LATE_WAIT });
+    }
     if (reasonIfFailed) {
       post('exportFailed', { id: p.id, purpose: p.purpose, format: p.format, reason: reasonIfFailed });
       return null;
@@ -554,7 +571,8 @@
   }
 
   // The patched editor hands over "Download as" / "Print" here. req: { c, outputformat, title, codepage, delimiter,
-  // delimiterChar, nobase64, isPrint }; data: the editor's file (its own format) or, for PDF, its print drawing.
+  // delimiterChar, nobase64, isPrint, printPages }; data: the editor's file (its own format) or, for PDF, its print
+  // drawing.
   // Returns true (taken); done(true) when the copy went to the app, done(false) shows the editor's error message.
   window.HetuOfficeDownloadAs = function (req, data, done) {
     var finish = function (ok) { try { done(ok === true); } catch (e) { /* editor gone */ } };
@@ -562,8 +580,20 @@
     var format = null;
     for (var f in FORMATS) if (FORMATS[f].code === req.outputformat) format = f;
     var purpose = req.isPrint ? 'print' : 'download';
-    var p = pendingExport && pendingExport.purpose === purpose && (purpose === 'print' || pendingExport.format === format)
-      ? endExport(null) : null;
+    var matches = function (x) { return x.purpose === purpose && (purpose === 'print' || x.format === format); };
+    var p = pendingExport && matches(pendingExport) ? endExport(null) : null;
+    if (!p) {
+      var now = Date.now();
+      lateExports = lateExports.filter(function (x) { return x.until > now; });
+      for (var i = 0; i < lateExports.length; i++) {
+        if (matches(lateExports[i])) {
+          // The copy of a request already answered "busy": not handed to the app.
+          lateExports.splice(i, 1);
+          finish(true);
+          return true;
+        }
+      }
+    }
     var job = { id: p ? p.id : '', purpose: purpose, format: format || String(req.outputformat) };
     var failed = function (reason, err) {
       if (err && window.console) console.error('Hetu Office:', 'export', err);
@@ -573,8 +603,10 @@
     if (state !== 'open') { failed('closed'); return true; }
     if (!format || !canExport(format) || (purpose === 'print' && format !== 'pdf')) { failed('format'); return true; }
     if (req.c !== 'save' && req.c !== 'savefromorigin') { failed('format'); return true; }
-    if (!kind.x2t) { deliver(job, pdfBytes.slice()); finish(true); return true; }
-    if (data === null || data === undefined || !data.length) { failed('convert'); return true; }
+    // The print panel's page range (Word, PowerPoint, a viewed PDF; a spreadsheet lays out its own range).
+    var pages = format === 'pdf' && kind.documentType !== 'cell' ? printPages(req.printPages) : '';
+    if (!kind.x2t && !pages) { deliver(job, pdfBytes.slice()); finish(true); return true; }
+    if (kind.x2t && (data === null || data === undefined || !data.length)) { failed('convert'); return true; }
     exporting += 1;
     var over = false;
     var timer = setTimeout(function () {
@@ -583,7 +615,10 @@
       exporting -= 1;
       failed('convert', new Error('conversion took too long'));
     }, CONVERT_WAIT);
-    convertCopy(format, req, data).then(function (bytes) {
+    var work = kind.x2t ? convertCopy(format, req, data) : Promise.resolve(pdfBytes.slice());
+    work.then(function (bytes) {
+      return pages ? keepPages(bytes, pages) : bytes;
+    }).then(function (bytes) {
       if (over) return;
       deliver(job, bytes);
       finish(true);
@@ -608,6 +643,31 @@
       mime: FORMATS[job.format].mime,
       bytes: copy
     }, [copy]);
+  }
+
+  // "2-3", "1,4-" (as the print panel gives it; "current" is already a number there); "" = every page.
+  function printPages(v) {
+    var pages = typeof v === 'string' ? v.replace(/\s+/g, '') : '';
+    return pages.length <= 200 && /^\d+(-\d*)?(,\d+(-\d*)?)*$/.test(pages) ? pages : '';
+  }
+
+  // A PDF with only the chosen pages: x2t PDF -> PDF with the page range (as ONLYOFFICE's converter prints a range).
+  function keepPages(bytes, pages) {
+    return loadX2t().then(function (x2t) {
+      var fs = x2t['FS'];
+      if (state !== 'open') throw new Error('closed');
+      fs.writeFile('/working/pages-in.pdf', bytes);
+      try {
+        return x2tConvert(x2t, '/working/pages-in.pdf', '/working/pages-out.pdf',
+          '<m_nFormatFrom>' + FORMATS.pdf.code + '</m_nFormatFrom>' +
+          '<m_nFormatTo>' + FORMATS.pdf.code + '</m_nFormatTo>' +
+          '<m_sJsonParams>' + xmlEscape(JSON.stringify({ printPages: pages })) + '</m_sJsonParams>' +
+          '<m_bIsNoBase64>true</m_bIsNoBase64>');
+      } finally {
+        try { fs.unlink('/working/pages-in.pdf'); } catch (e) { /* ignore */ }
+        try { fs.unlink('/working/pages-out.pdf'); } catch (e) { /* ignore */ }
+      }
+    });
   }
 
   // x2t: the editor's file -> docx/xlsx/pptx/csv, or its print drawing -> PDF (with the fonts it used).

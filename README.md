@@ -36,7 +36,11 @@ leaves the browser.
   * `0001-hetu-local-socket.patch`: in `common/editorscommon.js`, `getSocketIO()` returns the bridge's stand-in
     (`window.parent.HetuOfficeSocketIO`);
   * `0002-hetu-local-download-print.patch` (19 Dec 2026): in `common/apiBase.js`, `_downloadAsUsingServer()` hands
-    "Download as" and "Print" to the bridge (`window.parent.HetuOfficeDownloadAs`) instead of a document server.
+    "Download as" and "Print" (with the print panel's page range) to the bridge (`window.parent.HetuOfficeDownloadAs`)
+    instead of a document server.
+* `patches/web-apps/` (19 Dec 2026): `0001-hetu-download-formats.patch`: in each editor's
+  `main/app/view/FileMenuPanels.js` (Word, Excel, PowerPoint, PDF), File > Download as / Save copy as offer only what the
+  bridge makes (the file's own type, PDF, CSV for spreadsheets, the original of a PDF) when the editor runs inside Hetu.
 * `patches/x2t/`: our change to the converter (19 Dec 2026). `0001-hetu-utf-csv.patch`: in
   `core/UnicodeConverter/UnicodeConverter.cpp`, when ICU cannot convert (it cannot in the WebAssembly build), UTF-8
   and UTF-16 text is written correctly instead of every character being cut to one byte (a CSV lost Arabic, Hindi and
@@ -56,7 +60,7 @@ See [UPSTREAM.env](UPSTREAM.env):
 | Part | Source | Version |
 | --- | --- | --- |
 | Editor engine | github.com/ONLYOFFICE/sdkjs | `v9.3.0.140` (33521f0c) + our patches |
-| Editor screens | github.com/ONLYOFFICE/web-apps | `v9.3.0.140` (1dbf9a56) |
+| Editor screens | github.com/ONLYOFFICE/web-apps | `v9.3.0.140` (1dbf9a56) + our patch |
 | Converter x2t | github.com/cryptpad/onlyoffice-x2t-wasm (ONLYOFFICE core `v9.3.0.140` with the changes to compile it to WebAssembly, by the CryptPad team, AGPL v3) | 96886ff1 + our patch |
 | Font list and previews | ONLYOFFICE's own tools in the official image `onlyoffice/documentserver:9.3.0` (pinned by digest), from the fonts of github.com/ONLYOFFICE/core-fonts only | 9.3.0 |
 

@@ -51,12 +51,14 @@ function fakeFS() {
   };
 }
 
-function setup({ fileName = 'report.docx', x2tFails = false, noFontList = false } = {}) {
+function setup({ fileName = 'report.docx', x2tFails = false, noFontList = false, abortOn = null, picture = false, exportWait = 0 } = {}) {
   const sent = []; // messages to the app: { msg, origin, transfer }
   const listeners = { message: [] };
   const conversions = []; // x2t params.xml of each conversion
   const editorCalls = []; // calls the bridge made on the fake editor
   const fetched = []; // addresses the bridge fetched
+  const x2tLoads = []; // the file system of each x2t started (a fresh one after an x2t stopped)
+  let aborted = false;
   const fs = fakeFS();
   let editorConfig = null;
 
@@ -122,16 +124,25 @@ function setup({ fileName = 'report.docx', x2tFails = false, noFontList = false 
         appendChild() {
           // x2t.js "loads": the fake converter.
           setTimeout(() => {
-            win.Module.FS = fs;
-            win.Module.ccall = (name, ret, types, args) => {
-              const xml = new TextDecoder().decode(fs.readFile(args[0]));
+            const mod = win.Module;
+            const mfs = x2tLoads.length ? fakeFS() : fs;
+            x2tLoads.push(mfs);
+            mod.FS = mfs;
+            mod.ccall = (name, ret, types, args) => {
+              const xml = new TextDecoder().decode(mfs.readFile(args[0]));
               conversions.push(xml);
+              if (abortOn && !aborted && abortOn.test(xml)) {
+                aborted = true; // as WebAssembly out of memory: the module is dead
+                mod.onAbort('OOM');
+                throw new Error('Aborted(OOM)');
+              }
               if (x2tFails && !/Editor\.bin/.test(xml)) return 89;
               const to = /<m_sFileTo>([^<]*)<\/m_sFileTo>/.exec(xml)[1];
-              fs.writeFile(to, new TextEncoder().encode('OUT ' + path.posix.basename(to)));
+              if (picture && to === '/working/Editor.bin') mfs.writeFile('/working/media/image1.png', new Uint8Array([137, 80, 78, 71]));
+              mfs.writeFile(to, new TextEncoder().encode('OUT ' + path.posix.basename(to)));
               return 0;
             };
-            win.Module.onRuntimeInitialized();
+            mod.onRuntimeInitialized();
           }, 0);
         }
       }
@@ -147,7 +158,8 @@ function setup({ fileName = 'report.docx', x2tFails = false, noFontList = false 
     Blob,
     crypto: globalThis.crypto,
     atob: globalThis.atob,
-    setTimeout,
+    // exportWait: the bridge's 60 s "busy" wait, shortened for a test
+    setTimeout: (fn, ms) => setTimeout(fn, exportWait && ms === 60000 ? exportWait : ms),
     clearTimeout,
     Promise,
     Date,
@@ -190,7 +202,7 @@ function setup({ fileName = 'report.docx', x2tFails = false, noFontList = false 
   }
   const types = () => sent.map((s) => s.msg.type);
   const last = (type) => [...sent].reverse().find((s) => s.msg.type === type);
-  return { win, api, sent, fs, conversions, editorCalls, fetched, fromApp, key, open, types, last, get config() { return editorConfig; } };
+  return { win, api, sent, fs, conversions, editorCalls, fetched, x2tLoads, fromApp, key, open, types, last, get config() { return editorConfig; } };
 }
 
 test('starts with "ready" to the allowed app addresses only, never "*"', () => {
@@ -520,4 +532,78 @@ test('a PDF is read in this browser: the editor gets its blob: address (directUr
   const doc = setup();
   await doc.open();
   assert.equal(doc.config.document.directUrl, undefined, 'Office files are handed over by the stand-in server');
+});
+
+test('print with a page range (Word, PowerPoint): only those pages, through x2t PDF -> PDF', async () => {
+  const t = setup();
+  await t.open();
+  const done = [];
+  const print = (printPages) => t.win.HetuOfficeDownloadAs({ c: 'save', outputformat: 0x0201, nobase64: true, isPrint: true, printPages },
+    PRINT_DRAWING.slice(), (ok) => done.push(ok));
+  print('2-3');
+  await tick(10);
+  const pick = t.conversions.at(-1);
+  assert.match(t.conversions.at(-2), /<m_nFormatFrom>8196<\/m_nFormatFrom>/);
+  assert.match(pick, /<m_sFileFrom>\/working\/pages-in\.pdf<\/m_sFileFrom>/);
+  assert.match(pick, /<m_nFormatFrom>513<\/m_nFormatFrom><m_nFormatTo>513<\/m_nFormatTo><m_sJsonParams>{"printPages":"2-3"}<\/m_sJsonParams>/);
+  assert.equal(new TextDecoder().decode(new Uint8Array(t.last('exported').msg.bytes)), 'OUT pages-out.pdf');
+  assert.equal(t.last('exported').msg.purpose, 'print');
+  for (const all of ['all', undefined, '1;rm -rf', '"},"x":"']) {
+    const n = t.conversions.length;
+    print(all);
+    await tick(10);
+    assert.equal(t.conversions.length, n + 1, 'every page: one conversion only (' + all + ')');
+    assert.doesNotMatch(t.conversions.at(-1), /m_sJsonParams/);
+  }
+  assert.deepEqual(done, [true, true, true, true, true]);
+});
+
+test('print with a page range: a spreadsheet lays out its own range; a viewed PDF is cut too', async () => {
+  const sheet = setup({ fileName: 'Budget.xlsx' });
+  await sheet.open();
+  sheet.win.HetuOfficeDownloadAs({ c: 'save', outputformat: 0x0201, nobase64: true, isPrint: true, printPages: '2' }, PRINT_DRAWING.slice(), () => {});
+  await tick(10);
+  assert.doesNotMatch(sheet.conversions.at(-1), /m_sJsonParams/);
+
+  const pdf = setup({ fileName: 'scan.pdf' });
+  pdf.fromApp({ hetuOffice: 1, type: 'open', name: 'scan.pdf', bytes: new Uint8Array([37, 80, 68, 70]).buffer });
+  await tick(5);
+  pdf.config.events.onDocumentReady();
+  pdf.win.HetuOfficeDownloadAs({ c: 'save', outputformat: 0x0201, nobase64: true, isPrint: true, printPages: '1,3-' }, null, () => {});
+  await tick(10);
+  assert.match(pdf.conversions.at(-1), /{"printPages":"1,3-"}/);
+  assert.equal(new TextDecoder().decode(new Uint8Array(pdf.last('exported').msg.bytes)), 'OUT pages-out.pdf');
+});
+
+test('an x2t that stopped (out of memory) is replaced: the next save works, with the file\'s pictures', async () => {
+  const t = setup({ abortOn: /print\.bin/, picture: true });
+  await t.open();
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'big', format: 'pdf' });
+  await tick(10);
+  assert.equal(t.last('exportFailed').msg.reason, 'convert');
+  t.fromApp({ hetuOffice: 1, type: 'save' });
+  await tick(400);
+  assert.ok(t.last('saved'), 'saved after x2t stopped');
+  assert.equal(t.x2tLoads.length, 2, 'a fresh x2t');
+  assert.deepEqual([...t.x2tLoads[1].files.get('/working/media/image1.png')], [137, 80, 78, 71], 'the file\'s picture is there for the save');
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'again', format: 'pdf' });
+  await tick(10);
+  assert.equal(t.last('exported').msg.id, 'again');
+});
+
+test('a copy that comes after "busy" is dropped, never taken for the person\'s own download or print', async () => {
+  const t = setup({ exportWait: 20 });
+  await t.open();
+  let handOver = null;
+  t.api.asc_DownloadAs = (opts) => { handOver = () => t.win.HetuOfficeDownloadAs({ c: 'save', outputformat: opts.fileType, nobase64: true }, new Uint8Array([1]), () => {}); };
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'slow', format: 'docx' });
+  await tick(60);
+  assert.equal(t.last('exportFailed').msg.reason, 'busy');
+  handOver(); // the editor finally hands the copy over
+  await tick(10);
+  assert.equal(t.last('exported'), undefined, 'the late copy is not sent');
+  // The person's own Download as afterwards still works.
+  t.win.HetuOfficeDownloadAs({ c: 'save', outputformat: 0x0041, nobase64: true }, new Uint8Array([1]), () => {});
+  await tick(10);
+  assert.equal(t.last('exported').msg.id, '');
 });
