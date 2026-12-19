@@ -1,10 +1,14 @@
 # Builds the Hetu Office editor from source: the pinned ONLYOFFICE versions (UPSTREAM.env) + our patch + the bridge.
 # The result is the workflow artifact "hetu-office-editor-site" and a release v<ONLYOFFICE version>-hetu.<run>
 # (a .tar.gz of the site and its SHA-256), which the Hetu app's deploy takes by tag and checks.
+# 19 Dec 2026: also on every pull request to main (the same build and checks; the release step runs only on main),
+# plus the bridge's message tests (tests/).
 name: Build Hetu Office editor
 
 on:
   push:
+    branches: [main]
+  pull_request:
     branches: [main]
   workflow_dispatch:
 
@@ -16,6 +20,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  tests:
+    name: Bridge tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+      - name: Bridge message tests
+        run: node --test tests/bridge.test.mjs
+      - name: Our patches apply to the pinned sdkjs
+        run: |
+          set -euo pipefail
+          SDKJS_COMMIT=$(grep '^SDKJS_COMMIT=' UPSTREAM.env | cut -d= -f2)
+          git init -q sdkjs
+          git -C sdkjs remote add origin https://github.com/ONLYOFFICE/sdkjs.git
+          git -C sdkjs fetch -q --depth 1 origin "$SDKJS_COMMIT"
+          git -C sdkjs checkout -q FETCH_HEAD
+          for p in patches/sdkjs/*.patch; do git -C sdkjs apply --check --verbose "$GITHUB_WORKSPACE/$p"; done
+
   x2t:
     name: Converter x2t (WebAssembly)
     runs-on: ubuntu-24.04
@@ -93,6 +118,13 @@ jobs:
             "$DS/server/tools/allthemesgen" --converter-dir="$BIN" --src="$DS/sdkjs/slide/themes" --output=/out/sdkjs/common/Images --postfix=android --params=280,224
             rm -f /out/fonts/*.gz /out/sdkjs/common/*.gz /out/sdkjs/common/Images/*.gz
             chmod -R a+rX /out
+            # 19 Dec 2026: PDF export and print embed the fonts the editor uses; the core-fonts must cover Latin,
+            # Arabic and Devanagari (Hindi). One font per script is required here (open font licences).
+            for f in LiberationSans-Regular.ttf NotoNaskhArabic-Regular.ttf Lohit-Devanagari.ttf; do
+              found=$(find "$DS/core-fonts" -name "$f" | head -1)
+              if [ -z "$found" ]; then echo "missing font $f"; exit 1; fi
+              echo "font for PDF: $found"
+            done
           '
           ls -l fonts-out/sdkjs/common fonts-out/sdkjs/common/Images | head -40
           echo "fonts: $(ls fonts-out/fonts | wc -l) files, $(du -sh fonts-out/fonts | cut -f1)"
@@ -166,6 +198,7 @@ jobs:
           done
           for e in word cell slide; do test -s "src/sdkjs/deploy/sdkjs/$e/sdk-all-min.js"; done
           grep -l HetuOfficeSocketIO src/sdkjs/deploy/sdkjs/*/sdk-all*.js
+          grep -l HetuOfficeDownloadAs src/sdkjs/deploy/sdkjs/*/sdk-all*.js
           mkdir -p notices/sdkjs notices/web-apps
           cp src/sdkjs/3DPARTY.md notices/sdkjs/ && cp src/web-apps/3DPARTY.md notices/web-apps/
           tar -C src/web-apps/deploy -cf parts.tar web-apps
@@ -180,7 +213,7 @@ jobs:
 
   site:
     name: Site, artifact and release
-    needs: [x2t, fonts, editor]
+    needs: [tests, x2t, fonts, editor]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:

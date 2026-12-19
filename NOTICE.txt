@@ -11,10 +11,13 @@ The file converter x2t is ONLYOFFICE core 9.3.0 build 140 (Ascensio System SIA, 
 WebAssembly with the changes of github.com/cryptpad/onlyoffice-x2t-wasm (XWiki CryptPad Team, GNU AGPL v3).
 The fonts are those of github.com/ONLYOFFICE/core-fonts, each under its own open font licence.
 
-What TRANSMONY Ltd. changed (latest change: 10 December 2026):
+What TRANSMONY Ltd. changed (latest change: 19 December 2026):
   - sdkjs, common/editorscommon.js, function getSocketIO: when the page that holds the editor offers a local
     stand-in (window.parent.HetuOfficeSocketIO), the editor uses it instead of a network connection to a document
     server (patches/sdkjs/0001-hetu-local-socket.patch).
+  - sdkjs, common/apiBase.js, function _downloadAsUsingServer (19 December 2026): when the page that holds the editor
+    offers a local converter (window.parent.HetuOfficeDownloadAs), "Download as" and "Print" are converted there,
+    in the browser, instead of by a document server (patches/sdkjs/0002-hetu-local-download-print.patch).
   - Added the Hetu bridge page (index.html, hetu/), which hands the file between the Hetu app and the editor inside
     the browser and converts it with x2t.
   - Build only: inline scripts of the built pages are moved into files beside them, the service worker is left out,

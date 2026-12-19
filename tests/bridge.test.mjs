@@ -1,0 +1,413 @@
+// Hetu Office bridge: message tests (Copyright (C) 2026 TRANSMONY Ltd., AGPL v3).
+// Runs bridge/hetu/bridge.js in a small fake browser page (node:vm) with a fake editor and a fake x2t, and checks the
+// messages to and from the Hetu app: the origin checks, and (19 Dec 2026) requestSave, export / exported /
+// exportFailed for download, PDF, CSV and print.
+//   node --test tests/
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const BRIDGE = fs.readFileSync(path.join(here, '..', 'bridge', 'hetu', 'bridge.js'), 'utf8');
+const APP = 'https://app.hetuchat.com';
+const EDITOR = 'https://editor.example.cloudfront.net';
+const FONT_KEY = [0xA0, 0x66, 0xD6, 0x20, 0x14, 0x96, 0x47, 0xFA, 0x95, 0x69, 0xB8, 0x50, 0xB0, 0x41, 0x49, 0x48];
+const plain = (o) => JSON.parse(JSON.stringify(o));
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+
+// A plain TrueType file start (00 01 00 00) and the same file as the editor's server scrambles it.
+const PLAIN_FONT = Uint8Array.from({ length: 64 }, (_, i) => (i < 4 ? [0, 1, 0, 0][i] : i));
+const SERVED_FONT = PLAIN_FONT.map((b, i) => (i < 32 ? b ^ FONT_KEY[i % 16] : b));
+
+function fakeFS() {
+  const files = new Map();
+  const dirs = new Set(['/']);
+  return {
+    files,
+    mkdir(p) { if (dirs.has(p)) throw new Error('exists'); dirs.add(p); },
+    writeFile(p, data) {
+      files.set(p, typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data));
+    },
+    readFile(p) { if (!files.has(p)) throw new Error('ENOENT ' + p); return files.get(p).slice(); },
+    unlink(p) { if (!files.delete(p)) throw new Error('ENOENT ' + p); },
+    readdir(d) {
+      if (!dirs.has(d)) throw new Error('ENOENT ' + d);
+      return ['.', '..', ...[...files.keys()].filter((f) => path.posix.dirname(f) === d).map((f) => path.posix.basename(f))];
+    },
+    stat(p) { return { mode: dirs.has(p) ? 1 : 0 }; },
+    isDir(mode) { return mode === 1; }
+  };
+}
+
+function setup({ fileName = 'report.docx', x2tFails = false } = {}) {
+  const sent = []; // messages to the app: { msg, origin, transfer }
+  const listeners = { message: [] };
+  const conversions = []; // x2t params.xml of each conversion
+  const editorCalls = []; // calls the bridge made on the fake editor
+  const fs = fakeFS();
+  let editorConfig = null;
+
+  // The editor frame (ONLYOFFICE inside the bridge page): the parts the bridge uses.
+  const frameListeners = [];
+  const frameWin = {
+    Asc: {
+      asc_CDownloadOptions: function (fileType) {
+        this.fileType = fileType;
+        this.advancedOptions = null;
+        this.asc_setAdvancedOptions = (o) => { this.advancedOptions = o; };
+      },
+      asc_CTextOptions: function (codePage, delimiter) { this.codePage = codePage; this.delimiter = delimiter; }
+    },
+    AscFonts: {
+      g_font_files: [
+        { GetID: () => '001', GetStatus: () => 0 }, // loaded: goes to x2t
+        { GetID: () => '002', GetStatus: () => -1 } // not used: left out
+      ]
+    },
+    addEventListener(type, fn, capture) { frameListeners.push({ type, fn, capture: !!capture }); }
+  };
+  // The patched editor: Download as / Print hand the file to window.HetuOfficeDownloadAs (patches/sdkjs/0002).
+  const api = {
+    lastDone: null,
+    asc_nativeGetFile: () => 'DOCY;v5;0;',
+    asc_closeCellEditor() { editorCalls.push('closeCellEditor'); },
+    asc_DownloadAs(opts) {
+      editorCalls.push({ downloadAs: opts.fileType, advanced: opts.advancedOptions });
+      const req = { c: 'save', outputformat: opts.fileType, title: 'x', nobase64: true, isPrint: false };
+      if (opts.advancedOptions) { req.codepage = opts.advancedOptions.codePage; req.delimiter = opts.advancedOptions.delimiter; }
+      const data = opts.fileType === 0x0201 ? new Uint8Array([9, 9, 9]) : new Uint8Array([1, 2, 3]);
+      win.HetuOfficeDownloadAs(req, data, (ok) => { api.lastDone = ok; });
+    },
+    asc_Print() {
+      editorCalls.push('print');
+      win.HetuOfficeDownloadAs({ c: 'save', outputformat: 0x0201, nobase64: true, isPrint: true },
+        new Uint8Array([7, 7]), (ok) => { api.lastDone = ok; });
+    }
+  };
+  frameWin.editor = api;
+  const iframe = { contentWindow: frameWin };
+
+  const parent = {
+    postMessage(msg, origin, transfer) { sent.push({ msg, origin, transfer: transfer || [] }); }
+  };
+  const win = {
+    HETU_OFFICE_APP_ORIGINS: [APP, 'https://app.mygalaxy.global'],
+    HETU_OFFICE_BUILD: { onlyofficeVersion: '9.3.0', onlyofficeBuild: 140 },
+    parent,
+    localStorage: { clear() {} },
+    sessionStorage: { clear() {} },
+    navigator: { languages: ['en'], language: 'en' },
+    screen: { width: 1400, height: 900 },
+    matchMedia: () => ({ matches: false }),
+    location: { href: EDITOR + '/index.html', origin: EDITOR },
+    console: { error() {}, log() {} },
+    addEventListener(type, fn, capture) { (listeners[type] = listeners[type] || []).push({ fn, capture: !!capture }); },
+    DocsAPI: {
+      DocEditor: function (id, config) { editorConfig = config; this.destroyEditor = () => {}; }
+    },
+    document: {
+      currentScript: { src: EDITOR + '/v/b1/hetu/bridge.js' },
+      querySelector: (sel) => (sel === 'iframe[name="frameEditor"]' ? iframe : null),
+      createElement: (tag) => ({ tag }),
+      head: {
+        appendChild() {
+          // x2t.js "loads": the fake converter.
+          setTimeout(() => {
+            win.Module.FS = fs;
+            win.Module.ccall = (name, ret, types, args) => {
+              const xml = new TextDecoder().decode(fs.readFile(args[0]));
+              conversions.push(xml);
+              if (x2tFails && !/Editor\.bin/.test(xml)) return 89;
+              const to = /<m_sFileTo>([^<]*)<\/m_sFileTo>/.exec(xml)[1];
+              fs.writeFile(to, new TextEncoder().encode('OUT ' + path.posix.basename(to)));
+              return 0;
+            };
+            win.Module.onRuntimeInitialized();
+          }, 0);
+        }
+      }
+    },
+    fetch: async (url) => {
+      const u = String(url);
+      if (u === EDITOR + '/v/b1/fonts/001') return { ok: true, arrayBuffer: async () => SERVED_FONT.slice().buffer };
+      return { ok: false, status: 404 };
+    },
+    URL,
+    Blob,
+    crypto: globalThis.crypto,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    String,
+    Number,
+    Uint8Array,
+    ArrayBuffer,
+    TextEncoder,
+    TextDecoder
+  };
+  win.window = win;
+  vm.createContext(win);
+  vm.runInContext(BRIDGE, win, { filename: 'bridge.js' });
+
+  function fromApp(data, { origin = APP, source = parent } = {}) {
+    for (const l of listeners.message) l.fn({ origin, source, data });
+  }
+  function key(target, init) {
+    const e = {
+      key: init.key, keyCode: init.keyCode || 0, ctrlKey: !!init.ctrl, metaKey: !!init.meta, shiftKey: !!init.shift,
+      altKey: false, repeat: false, defaultPrevented: !!init.prevented, stopped: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopImmediatePropagation() { this.stopped = true; }
+    };
+    const list = target === 'frame' ? frameListeners : (listeners.keydown || []).map((l) => ({ type: 'keydown', ...l }));
+    for (const l of list.filter((x) => x.type === 'keydown' && x.capture)) l.fn(e);
+    if (!e.stopped) for (const l of list.filter((x) => x.type === 'keydown' && !x.capture)) l.fn(e);
+    return e;
+  }
+  async function open(name = fileName) {
+    fromApp({ hetuOffice: 1, type: 'open', name, bytes: new Uint8Array([80, 75, 3, 4]).buffer });
+    await tick(5);
+    assert.ok(editorConfig, 'the editor was started');
+    editorConfig.events.onAppReady();
+    editorConfig.events.onDocumentReady();
+  }
+  const types = () => sent.map((s) => s.msg.type);
+  const last = (type) => [...sent].reverse().find((s) => s.msg.type === type);
+  return { win, api, sent, fs, conversions, editorCalls, fromApp, key, open, types, last, get config() { return editorConfig; } };
+}
+
+test('starts with "ready" to the allowed app addresses only, never "*"', () => {
+  const t = setup();
+  assert.deepEqual(t.types(), ['ready', 'ready']);
+  assert.deepEqual(t.sent.map((s) => s.origin), [APP, 'https://app.mygalaxy.global']);
+});
+
+test('origin check: messages from other addresses, other windows or another version are ignored', async () => {
+  const t = setup();
+  t.sent.length = 0;
+  const msg = { hetuOffice: 1, type: 'open', name: 'a.docx', bytes: new Uint8Array([1]).buffer };
+  t.fromApp(msg, { origin: 'https://evil.example' });
+  t.fromApp(msg, { source: {} }); // right address, but not the window that framed the editor
+  t.fromApp({ ...msg, hetuOffice: 2 });
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'x1', format: 'pdf' }, { origin: 'https://evil.example' });
+  await tick(5);
+  assert.equal(t.config, null, 'the editor was not started');
+  assert.deepEqual(t.sent, [], 'nothing was answered');
+});
+
+test('origin check: after the first good message, only that address is listened to and answered', async () => {
+  const t = setup();
+  await t.open();
+  t.sent.length = 0;
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'x1', format: 'docx' }, { origin: 'https://app.mygalaxy.global' });
+  await tick(5);
+  assert.deepEqual(t.sent, [], 'the other allowed address is ignored now');
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'x2', format: 'docx' });
+  await tick(5);
+  assert.ok(t.sent.length > 0);
+  for (const s of t.sent) assert.equal(s.origin, APP);
+});
+
+test('the editor is set up with Download as and Print on', async () => {
+  const t = setup();
+  await t.open();
+  assert.equal(t.config.document.permissions.download, true);
+  assert.equal(t.config.document.permissions.print, true);
+  assert.deepEqual(t.types().slice(-1), ['opened']);
+});
+
+test('export docx: the app gets "exported" with the file, moved not copied', async () => {
+  const t = setup();
+  await t.open();
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'req-1', format: 'docx' });
+  await tick(5);
+  const m = t.last('exported');
+  assert.ok(m, 'exported was sent');
+  assert.deepEqual(Object.keys(m.msg).sort(), ['bytes', 'format', 'hetuOffice', 'id', 'mime', 'name', 'purpose', 'type']);
+  assert.equal(m.msg.hetuOffice, 1);
+  assert.equal(m.msg.id, 'req-1');
+  assert.equal(m.msg.purpose, 'download');
+  assert.equal(m.msg.format, 'docx');
+  assert.equal(m.msg.name, 'report.docx');
+  assert.equal(m.msg.mime, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+  assert.ok(m.msg.bytes instanceof ArrayBuffer || Object.prototype.toString.call(m.msg.bytes) === '[object ArrayBuffer]');
+  assert.equal(new TextDecoder().decode(new Uint8Array(m.msg.bytes)), 'OUT export.docx');
+  assert.equal(m.transfer.length, 1);
+  assert.equal(m.transfer[0], m.msg.bytes);
+  assert.equal(m.origin, APP);
+  assert.equal(t.api.lastDone, true, 'the editor is told it went well');
+  assert.deepEqual(t.editorCalls.filter((c) => c.downloadAs), [{ downloadAs: 0x0041, advanced: null }]);
+  const xml = t.conversions.at(-1);
+  assert.match(xml, /<m_sFileFrom>\/working\/export\.bin<\/m_sFileFrom>/);
+  assert.match(xml, /<m_sFileTo>\/working\/export\.docx<\/m_sFileTo>/);
+  assert.ok(!t.fs.files.has('/working/export.bin') && !t.fs.files.has('/working/export.docx'), 'nothing left in x2t');
+});
+
+test('export pdf: the print drawing goes to x2t with the editor\'s loaded fonts, unscrambled', async () => {
+  const t = setup();
+  await t.open();
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'p', format: 'pdf' });
+  await tick(10);
+  const m = t.last('exported');
+  assert.equal(m.msg.format, 'pdf');
+  assert.equal(m.msg.purpose, 'download');
+  assert.equal(m.msg.mime, 'application/pdf');
+  assert.equal(m.msg.name, 'report.pdf');
+  const xml = t.conversions.at(-1);
+  assert.match(xml, /<m_nFormatFrom>8196<\/m_nFormatFrom>/);
+  assert.match(xml, /<m_nFormatTo>513<\/m_nFormatTo>/);
+  assert.match(xml, /<m_sFontDir>\/working\/fonts\/<\/m_sFontDir>/);
+  assert.match(xml, /<m_bIsNoBase64>true<\/m_bIsNoBase64>/);
+  assert.deepEqual([...t.fs.files.get('/working/fonts/001.ttf')], [...PLAIN_FONT]);
+  assert.ok(!t.fs.files.has('/working/fonts/002.ttf'), 'fonts the editor did not load are not fetched');
+});
+
+test('export csv: only for spreadsheets, UTF-8 and comma', async () => {
+  const doc = setup();
+  await doc.open();
+  doc.fromApp({ hetuOffice: 1, type: 'export', id: 'c1', format: 'csv' });
+  await tick(5);
+  assert.deepEqual(plain(doc.last('exportFailed').msg), { hetuOffice: 1, type: 'exportFailed', id: 'c1', purpose: 'download', format: 'csv', reason: 'format' });
+  assert.equal(doc.last('exported'), undefined);
+
+  const sheet = setup({ fileName: 'Budget 2027.xlsx' });
+  await sheet.open();
+  sheet.fromApp({ hetuOffice: 1, type: 'export', id: 'c2', format: 'csv' });
+  await tick(5);
+  const m = sheet.last('exported');
+  assert.equal(m.msg.name, 'Budget 2027.csv');
+  assert.equal(m.msg.mime, 'text/csv');
+  const call = sheet.editorCalls.find((c) => c.downloadAs);
+  assert.equal(call.downloadAs, 0x0104);
+  assert.equal(call.advanced.codePage, 46);
+  assert.equal(call.advanced.delimiter, 4);
+  assert.match(sheet.conversions.at(-1), /<m_nCsvTxtEncoding>46<\/m_nCsvTxtEncoding><m_nCsvDelimiter>4<\/m_nCsvDelimiter>/);
+  assert.ok(sheet.editorCalls.includes('closeCellEditor'), 'a cell being typed in is finished first');
+});
+
+test('export: unknown formats and bad ids', async () => {
+  const t = setup({ fileName: 'deck.pptx' });
+  await t.open();
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'x', format: 'docx' });
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'y', format: 'exe' });
+  await tick(5);
+  assert.deepEqual(t.sent.filter((s) => s.msg.type === 'exportFailed').map((s) => [s.msg.id, s.msg.reason]), [['x', 'format'], ['y', 'format']]);
+  t.fromApp({ hetuOffice: 1, type: 'export', id: '<script>', format: 'pptx' });
+  await tick(5);
+  assert.equal(t.last('exported').msg.id, '', 'an id that does not fit is not echoed');
+});
+
+test('print (app or Ctrl+P): a PDF with purpose "print"', async () => {
+  const t = setup();
+  await t.open();
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'pr1', purpose: 'print', format: 'docx' });
+  await tick(10);
+  assert.ok(t.editorCalls.includes('print'), 'the editor\'s own print path was used');
+  const m = t.last('exported');
+  assert.equal(m.msg.id, 'pr1');
+  assert.equal(m.msg.purpose, 'print');
+  assert.equal(m.msg.format, 'pdf');
+  assert.equal(m.msg.mime, 'application/pdf');
+});
+
+test('the editor\'s own File > Download as: exported with id ""', async () => {
+  const t = setup({ fileName: 'Budget.xlsx' });
+  await t.open();
+  const Opts = t.win.document.querySelector('iframe[name="frameEditor"]').contentWindow.Asc.asc_CDownloadOptions;
+  t.api.asc_DownloadAs(new Opts(0x0101));
+  await tick(5);
+  const m = t.last('exported');
+  assert.equal(m.msg.id, '');
+  assert.equal(m.msg.format, 'xlsx');
+  assert.equal(m.msg.name, 'Budget.xlsx');
+});
+
+test('a failed conversion is "exportFailed" (never "error", so a waiting save is not failed)', async () => {
+  const t = setup({ x2tFails: true });
+  await t.open();
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'f1', format: 'pdf' });
+  await tick(10);
+  assert.deepEqual(plain(t.last('exportFailed').msg), { hetuOffice: 1, type: 'exportFailed', id: 'f1', purpose: 'download', format: 'pdf', reason: 'convert' });
+  assert.equal(t.last('error'), undefined);
+  assert.equal(t.api.lastDone, false, 'the editor shows its own error message');
+});
+
+test('export before a file is open, or after close: exportFailed "closed"', async () => {
+  const t = setup();
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'e', format: 'pdf' });
+  assert.equal(t.last('exportFailed').msg.reason, 'closed');
+  await t.open();
+  t.fromApp({ hetuOffice: 1, type: 'close' });
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'e2', format: 'pdf' });
+  assert.equal(t.last('exportFailed').msg.id, 'e2');
+  assert.equal(t.last('exportFailed').msg.reason, 'closed');
+});
+
+test('Ctrl+S / Cmd+S in the editor: requestSave, and the browser\'s Save dialog is blocked', async () => {
+  const t = setup();
+  await t.open();
+  t.sent.length = 0;
+  const e = t.key('frame', { key: 's', keyCode: 83, ctrl: true });
+  assert.equal(e.defaultPrevented, true);
+  assert.equal(e.stopped, true);
+  assert.deepEqual(t.types(), ['requestSave']);
+  t.key('frame', { key: 's', keyCode: 83, meta: true }); // a second press at once (key bounce): asked once
+  assert.deepEqual(t.types(), ['requestSave']);
+  await tick(850);
+  t.key('frame', { key: 'S', keyCode: 83, meta: true });
+  assert.deepEqual(t.types(), ['requestSave', 'requestSave']);
+  const shift = t.key('frame', { key: 'S', keyCode: 83, ctrl: true, shift: true }); // the editor's "Download as"
+  assert.equal(shift.defaultPrevented, false);
+  const plain = t.key('frame', { key: 's', keyCode: 83 });
+  assert.equal(plain.defaultPrevented, false);
+  assert.deepEqual(t.types(), ['requestSave', 'requestSave']);
+  // On the bridge page itself too.
+  await tick(850);
+  const outer = t.key('page', { key: 's', keyCode: 83, ctrl: true });
+  assert.equal(outer.defaultPrevented, true);
+  assert.deepEqual(t.types(), ['requestSave', 'requestSave', 'requestSave']);
+});
+
+test('Ctrl+P: left to the editor when it takes it, otherwise the bridge prints', async () => {
+  const t = setup();
+  await t.open();
+  t.key('frame', { key: 'p', keyCode: 80, ctrl: true, prevented: true }); // the editor opened its print panel
+  await tick(10);
+  assert.ok(!t.editorCalls.includes('print'));
+  const e = t.key('frame', { key: 'p', keyCode: 80, ctrl: true });
+  assert.equal(e.defaultPrevented, true);
+  await tick(10);
+  assert.ok(t.editorCalls.includes('print'));
+  assert.equal(t.last('exported').msg.purpose, 'print');
+});
+
+test('a PDF opened for viewing is exported and printed as it is', async () => {
+  const t = setup({ fileName: 'scan.pdf' });
+  t.fromApp({ hetuOffice: 1, type: 'open', name: 'scan.pdf', bytes: new Uint8Array([37, 80, 68, 70]).buffer });
+  await tick(5);
+  t.config.events.onDocumentReady();
+  t.fromApp({ hetuOffice: 1, type: 'export', id: 'v', format: 'pdf' });
+  const m = t.last('exported');
+  assert.deepEqual([...new Uint8Array(m.msg.bytes)], [37, 80, 68, 70]);
+  assert.equal(m.msg.name, 'scan.pdf');
+  t.key('frame', { key: 's', keyCode: 83, ctrl: true });
+  assert.equal(t.last('requestSave'), undefined, 'nothing to save in a PDF opened for viewing');
+});
+
+test('F5 / Ctrl+R the editor did not use are blocked (they would reload the page and lose changes)', async () => {
+  const t = setup();
+  await t.open();
+  assert.equal(t.key('frame', { key: 'F5', keyCode: 116 }).defaultPrevented, true);
+  assert.equal(t.key('frame', { key: 'F5', keyCode: 116, shift: true }).defaultPrevented, true);
+  assert.equal(t.key('frame', { key: 'r', keyCode: 82, ctrl: true }).defaultPrevented, true);
+  assert.equal(t.key('frame', { key: 'r', keyCode: 82 }).defaultPrevented, false, 'typing r is untouched');
+  assert.equal(t.key('frame', { key: 'b', keyCode: 66, ctrl: true }).defaultPrevented, false, 'other keys are the editor\'s');
+});

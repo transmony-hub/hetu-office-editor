@@ -20,14 +20,25 @@ leaves the browser.
 
 * `bridge/index.html`, `bridge/hetu/bridge.js`: the page the app opens. It
   * talks to the app (messages `{ hetuOffice: 1, type, ... }`: editor to app `ready`, `opened`, `dirty`, `saved`,
-    `error`; app to editor `open`, `save`, `clean`, `close`), only with the app addresses in `bridge/hetu/origins.js`;
+    `error`, `requestSave`, `exported`, `exportFailed`; app to editor `open`, `save`, `clean`, `close`,
+    `export`), only with the app addresses in `bridge/hetu/origins.js`; the full list with every field is at the top of
+    `bridge/hetu/bridge.js`;
   * converts `.docx` `.xlsx` `.pptx` with x2t (ONLYOFFICE core compiled to WebAssembly) to the editor's own format and
-    back;
+    back, and (since 19 Dec 2026) makes the copies of File > Download as (the file's own type, PDF, CSV for
+    spreadsheets) and Print (a PDF) in the browser too, and hands them to the app (`exported`), which saves, sends or
+    prints them;
+  * catches Ctrl+S / Cmd+S in the editor and asks the app to save (`requestSave`); the other Office keys are the
+    editor's own ([docs/SHORTCUTS.md](docs/SHORTCUTS.md));
   * stands in for the ONLYOFFICE document server for one person (licence, open, locks, save acknowledgements), in the
     page, keeping nothing.
-* `patches/sdkjs/0001-hetu-local-socket.patch`: **our only change to ONLYOFFICE's code.** In
-  `common/editorscommon.js`, `getSocketIO()` returns the bridge's stand-in when the page holding the editor offers one
-  (`window.parent.HetuOfficeSocketIO`); otherwise nothing changes.
+* `patches/sdkjs/`: **our only changes to ONLYOFFICE's code**, two small hooks that do nothing unless the page holding
+  the editor offers the bridge:
+  * `0001-hetu-local-socket.patch`: in `common/editorscommon.js`, `getSocketIO()` returns the bridge's stand-in
+    (`window.parent.HetuOfficeSocketIO`);
+  * `0002-hetu-local-download-print.patch` (19 Dec 2026): in `common/apiBase.js`, `_downloadAsUsingServer()` hands
+    "Download as" and "Print" to the bridge (`window.parent.HetuOfficeDownloadAs`) instead of a document server.
+* `tests/bridge.test.mjs`: the bridge's message tests (origin checks, save, export, print, keys), run with
+  `node --test tests/` (no packages needed).
 * `tools/assemble.mjs`: puts the built parts together. The editor's address sends a strict Content-Security-Policy
   (no inline scripts), so the inline `<script>` blocks of the built pages are moved into files beside them, unchanged.
   The editors' service worker is left out (nothing is cached in the browser), and the bridge wipes the editors' small
@@ -47,12 +58,13 @@ See [UPSTREAM.env](UPSTREAM.env):
 
 ## Build
 
-`.github/workflows/build.yml` (GitHub Actions, Ubuntu) builds everything from source on every push to `main`:
+`.github/workflows/build.yml` (GitHub Actions, Ubuntu) builds everything from source on every push to `main` and on every
+pull request (the same build and checks, plus the bridge tests; only `main` makes a release):
 
 1. **x2t**: the Dockerfile of onlyoffice-x2t-wasm at the pinned commit (`docker build --target output`), cached by
    commit;
 2. **fonts**: `allfontsgen` and `allthemesgen` from the pinned DocumentServer image, over the core-fonts only;
-3. **editor**: web-apps and sdkjs at the pinned commits, our patch applied, built with ONLYOFFICE's own Grunt builds
+3. **editor**: web-apps and sdkjs at the pinned commits, our patches applied, built with ONLYOFFICE's own Grunt builds
    (`grunt` in `web-apps/build`, `grunt --level=ADVANCED` in `sdkjs/build`), as ONLYOFFICE's build_tools do;
 4. **site**: `tools/assemble.mjs`; the result is uploaded as the workflow artifact and published as a release
    (`v9.3.0.140-hetu.<run>`, a `.tar.gz` and its SHA-256). The Hetu app's deploy takes a release by its tag and

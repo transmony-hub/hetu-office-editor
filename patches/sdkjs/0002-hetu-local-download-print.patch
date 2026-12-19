@@ -1,0 +1,54 @@
+diff --git a/common/apiBase.js b/common/apiBase.js
+index ff40323..a438f3c 100644
+--- a/common/apiBase.js
++++ b/common/apiBase.js
+@@ -2602,6 +2602,49 @@
+ 	baseEditorsApi.prototype._downloadAsUsingServer                        = function (actionType, options, oAdditionalData, dataContainer, downloadType)
+ 	{
+ 		var t = this;
++		// Hetu Office (changed by TRANSMONY Ltd., 19 Dec 2026): there is no document server. When the page that holds
++		// this editor (same origin) offers a local converter, "Download as" and "Print" are converted there, in this
++		// browser, and the file is handed to the Hetu app; nothing is sent to any server. Requests that wait for a server
++		// answer (options.callback) and pages without the converter go on unchanged.
++		if (!options.callback)
++		{
++			var hetuConvert = null;
++			try
++			{
++				var hetuParent = window.parent;
++				if (hetuParent && hetuParent !== window && typeof hetuParent['HetuOfficeDownloadAs'] === 'function')
++					hetuConvert = hetuParent['HetuOfficeDownloadAs'];
++			}
++			catch (e)
++			{
++			}
++			if (hetuConvert)
++			{
++				var hetuEnded = false;
++				var hetuDone = function (isOk)
++				{
++					if (hetuEnded)
++						return;
++					hetuEnded = true;
++					if (true !== isOk)
++						t.sendEvent('asc_onError', options.errorDirect || c_oAscError.ID.ConvertationSaveError, c_oAscError.Level.NoCritical);
++					if (actionType)
++						t.sync_EndAction(c_oAscAsyncActionType.BlockInteraction, actionType);
++				};
++				var hetuRequest = {
++					'c'             : oAdditionalData['c'],
++					'outputformat'  : oAdditionalData['outputformat'],
++					'title'         : oAdditionalData['title'],
++					'codepage'      : oAdditionalData['codepage'],
++					'delimiter'     : oAdditionalData['delimiter'],
++					'delimiterChar' : oAdditionalData['delimiterChar'],
++					'nobase64'      : !!oAdditionalData['nobase64'],
++					'isPrint'       : (c_oAscAsyncAction.Print === actionType || !!options.isPdfPrint)
++				};
++				if (true === hetuConvert(hetuRequest, dataContainer.data, hetuDone))
++					return;
++			}
++		}
+ 		this.fCurCallback = null;
+ 		if (!options.callback)
+ 		{

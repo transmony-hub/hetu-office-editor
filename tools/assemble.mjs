@@ -166,16 +166,19 @@ const must = [
 for (const m of must) if (!fs.existsSync(path.join(root, m))) problems.push(`missing ${m}`);
 const fontCount = fs.existsSync(path.join(root, 'fonts')) ? fs.readdirSync(path.join(root, 'fonts')).length : 0;
 if (fontCount < 20) problems.push(`only ${fontCount} font files`);
-// The one change to the editor must be in the built engine of every editor the app opens.
+// Our changes to the editor (patches/sdkjs: the local stand-in server, and since 19 Dec 2026 the local Download as /
+// Print) must be in the built engine of every editor the app opens.
 for (const ed of ['word', 'cell', 'slide']) {
   const dir = path.join(root, 'sdkjs', ed);
-  let found = false;
-  if (fs.existsSync(dir)) {
-    for (const f of fs.readdirSync(dir)) {
-      if (/^sdk-all.*\.js$/.test(f) && fs.readFileSync(path.join(dir, f), 'utf8').includes('HetuOfficeSocketIO')) found = true;
+  for (const mark of ['HetuOfficeSocketIO', 'HetuOfficeDownloadAs']) {
+    let found = false;
+    if (fs.existsSync(dir)) {
+      for (const f of fs.readdirSync(dir)) {
+        if (/^sdk-all.*\.js$/.test(f) && fs.readFileSync(path.join(dir, f), 'utf8').includes(mark)) found = true;
+      }
     }
+    if (!found) problems.push(`the Hetu change ${mark} is not in sdkjs/${ed}`);
   }
-  if (!found) problems.push(`the Hetu change is not in sdkjs/${ed}`);
 }
 // Plain files and folders only (the deploy refuses links too).
 walk(out, (p) => { if (fs.lstatSync(p).isSymbolicLink()) problems.push(`link: ${path.relative(out, p)}`); });
