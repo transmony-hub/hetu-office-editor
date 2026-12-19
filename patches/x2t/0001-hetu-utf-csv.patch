@@ -1,0 +1,89 @@
+diff --git a/core/UnicodeConverter/UnicodeConverter.cpp b/core/UnicodeConverter/UnicodeConverter.cpp
+index 1a4ebeea..2e2352e4 100644
+--- a/core/UnicodeConverter/UnicodeConverter.cpp
++++ b/core/UnicodeConverter/UnicodeConverter.cpp
+@@ -203,11 +203,82 @@ namespace NSUnicodeConverter
+ 
+ 			if (sRes.empty() && nInputLen > 0)
+ 			{
+-				std::wstring ws(sInput, nInputLen);
+-				sRes = std::string(ws.begin(), ws.end());
++				// Hetu Office (changed by TRANSMONY Ltd., 19 Dec 2026): when ICU cannot convert (as in the WebAssembly build), UTF-8 and UTF-16 are
++				// written here, instead of every character being cut to its low byte (a CSV lost Arabic, Hindi...).
++				if (!HetuFromUnicodeUtf(sInput, nInputLen, converterName, sRes))
++				{
++					std::wstring ws(sInput, nInputLen);
++					sRes = std::string(ws.begin(), ws.end());
++				}
+ 			}
+ 			return sRes;
+ 		}
++		static bool HetuFromUnicodeUtf(const wchar_t* sInput, const unsigned int& nInputLen, const char* converterName, std::string& sRes)
++		{
++			std::string sName(converterName ? converterName : "");
++			int nForm = (sName == "UTF-8") ? 8 : ((sName == "UTF-16LE") ? 16 : ((sName == "UTF-16BE") ? 17 : 0));
++			if (0 == nForm)
++				return false;
++			sRes.clear();
++			for (unsigned int i = 0; i < nInputLen; ++i)
++			{
++				uint32_t c = (uint32_t)sInput[i];
++				if (2 == sizeof(wchar_t) && c >= 0xD800 && c <= 0xDBFF && i + 1 < nInputLen)
++				{
++					uint32_t c2 = (uint32_t)sInput[i + 1];
++					if (c2 >= 0xDC00 && c2 <= 0xDFFF)
++					{
++						c = 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00);
++						++i;
++					}
++				}
++				if (c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF))
++					c = 0xFFFD;
++				if (8 == nForm)
++				{
++					if (c < 0x80)
++					{
++						sRes += (char)c;
++					}
++					else if (c < 0x800)
++					{
++						sRes += (char)(0xC0 | (c >> 6));
++						sRes += (char)(0x80 | (c & 0x3F));
++					}
++					else if (c < 0x10000)
++					{
++						sRes += (char)(0xE0 | (c >> 12));
++						sRes += (char)(0x80 | ((c >> 6) & 0x3F));
++						sRes += (char)(0x80 | (c & 0x3F));
++					}
++					else
++					{
++						sRes += (char)(0xF0 | (c >> 18));
++						sRes += (char)(0x80 | ((c >> 12) & 0x3F));
++						sRes += (char)(0x80 | ((c >> 6) & 0x3F));
++						sRes += (char)(0x80 | (c & 0x3F));
++					}
++				}
++				else
++				{
++					uint32_t units[2] = { c, 0 };
++					int nUnits = 1;
++					if (c >= 0x10000)
++					{
++						units[0] = 0xD800 + ((c - 0x10000) >> 10);
++						units[1] = 0xDC00 + ((c - 0x10000) & 0x3FF);
++						nUnits = 2;
++					}
++					for (int k = 0; k < nUnits; ++k)
++					{
++						char lo = (char)(units[k] & 0xFF), hi = (char)((units[k] >> 8) & 0xFF);
++						if (16 == nForm) { sRes += lo; sRes += hi; }
++						else { sRes += hi; sRes += lo; }
++					}
++				}
++			}
++			return true;
++		}
+ 		std::wstring toUnicode(const char* sInput, const unsigned int& nInputLen, int nCodePage, bool isExact)
+ 		{
+ 			std::wstring sRes = L"";

@@ -8,15 +8,32 @@
  * 1. Talks to the Hetu app (window.parent) with the Hetu Office messages, version 1, both ways
  *    { hetuOffice: 1, type, ... }:
  *      editor -> app: ready | opened | dirty { dirty } | saved { bytes } | error
- *      app -> editor: open { name, bytes } | save | clean | close
+ *                     | requestSave | exported { id, purpose, format, name, mime, bytes } | exportFailed { id, purpose,
+ *                     format, reason }
+ *      app -> editor: open { name, bytes } | save | clean | close | export { id, format, purpose }
  *    Messages are taken only from window.parent with an allowed origin (hetu/origins.js), and sent only to that
  *    origin (never "*"). After answering save, "dirty: true" is sent again on the next change; "clean" clears the
  *    flag only when nothing changed since that save.
+ *    19 Dec 2026 (Mukul: "files must work exactly like MS Office: save, download, PDF, print, and the shortcuts"):
+ *      - requestSave: Ctrl+S / Cmd+S inside the editor. The app runs its own save (it sends "save"; the file is locked
+ *        and saved as a new version there, with the conflict check). The browser's Save dialog never opens here.
+ *      - export { id, format, purpose }: the app asks for a copy. format = the file's own type (docx | xlsx | pptx),
+ *        pdf, or csv (spreadsheets: the active sheet, UTF-8, comma); purpose = "download" (default) or "print" (a PDF
+ *        laid out for printing; format is then pdf). id: 1-64 letters, digits, "-" or "_", given back as it is.
+ *      - exported: the copy, moved (not copied) to the app, from an export request OR from the editor's own
+ *        File > Download as (id "", purpose "download") / Print, Ctrl+P (id "", purpose "print"). With purpose "print"
+ *        the app prints the PDF itself: this frame is sandboxed without allow-modals, so it cannot open the print
+ *        dialog. The app decides where a download goes (device, Drive or Vault folder, chat).
+ *      - exportFailed: no copy (reason: format | busy | closed | convert). Never "error", so a save waiting for its
+ *        answer is not failed by a failed export.
  * 2. Converts the file in this browser with x2t (ONLYOFFICE core, compiled to WebAssembly): .docx/.xlsx/.pptx to the
- *    editor's own format on open, and back on save. Nothing is uploaded anywhere.
+ *    editor's own format on open, and back on save, export (also to PDF and CSV) and print. Nothing is uploaded
+ *    anywhere. For a PDF the fonts the print drawing names are fetched again from this address (they are the editor's
+ *    own files, from the browser's cache) and given to x2t.
  * 3. Stands in for the ONLYOFFICE document server: the one upstream change (patches/sdkjs) makes the editor use
  *    window.parent.HetuOfficeSocketIO (below) instead of a network socket. It answers the editor the way a single-user
- *    server does (licence, auth, open, locks, save acknowledgements) and keeps nothing.
+ *    server does (licence, auth, open, locks, save acknowledgements) and keeps nothing. The second change
+ *    (patches/sdkjs/0002) sends "Download as" and "Print" to window.parent.HetuOfficeDownloadAs (below) instead.
  *
  * Rules (checked in review): no storage (localStorage, IndexedDB, Cache), no navigation, no network except the
  * editor's own files from this address.
@@ -38,6 +55,19 @@
     pptx: { documentType: 'slide', mode: 'edit', x2t: true },
     pdf: { documentType: 'pdf', mode: 'view', x2t: false }
   };
+  // What a file can be exported as (19 Dec 2026): its own type, PDF, and for spreadsheets CSV. The numbers are
+  // ONLYOFFICE's file type codes (sdkjs common/commonDefines.js c_oAscFileType, the same as x2t's).
+  var FORMATS = {
+    docx: { code: 0x0041, mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+    xlsx: { code: 0x0101, mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+    pptx: { code: 0x0081, mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' },
+    csv: { code: 0x0104, mime: 'text/csv' },
+    pdf: { code: 0x0201, mime: 'application/pdf' }
+  };
+  var EXPORTS = { docx: ['docx', 'pdf'], xlsx: ['xlsx', 'pdf', 'csv'], pptx: ['pptx', 'pdf'], pdf: ['pdf'] };
+  var CANVAS_PDF = 0x2004; // x2t: the editor's print drawing (AVS_OFFICESTUDIO_FILE_CANVAS_PDF)
+  var EXPORT_WAIT = 60000; // an export the editor did not start within this time is answered "busy"
+  var CONVERT_WAIT = 120000; // a conversion not finished within this time is answered "convert" (editor unblocked)
   var LANGS = ['en', 'ar', 'de', 'es', 'fr', 'hi', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'ru', 'tr', 'uk', 'zh'];
 
   // Where this script is served from (v/<build>/hetu/bridge.js): x2t and the editor files are beside it.
@@ -60,7 +90,18 @@
   // edits made after it.
   var editorModified = false;
   var saving = false;
-  var mediaFiles = {}; // 'media/x.png' -> bytes written into x2t for the save (pasted images)
+  var mediaFiles = {}; // 'media/x.png' -> bytes written into x2t for save and export (the file's and pasted pictures)
+  var docName = ''; // the name the file was opened with
+  var pdfBytes = null; // a PDF opened for viewing: exported / printed as it is
+  var pendingExport = null; // { id, format, purpose, timer }: the app's export request until the editor hands it over
+  var exporting = 0; // conversions running
+  // The app's export requests are numbered (exportSeq) and the number goes with the editor's options to
+  // HetuOfficeDownloadAs (patches/sdkjs/0002, hetuSeq). A copy whose request was already answered "busy" is dropped
+  // (busySeqs), so the app never takes it for a download or print the person started; a copy without a number is the
+  // person's own (menu, Ctrl+P) and is always handed over (19 Dec 2026).
+  var exportSeq = 0;
+  var busySeqs = {};
+  var fontBytes = {}; // font file id -> bytes for x2t (public font files of this editor, kept until the page goes)
 
   // ---------------------------------------------------------------------------------------------------------------
   // Storage: the editors keep small UI settings in localStorage. Nothing of the document is kept there, but the rule
@@ -127,6 +168,7 @@
         case 'save': onSave(); break;
         case 'clean': onClean(); break;
         case 'close': onClose(); break;
+        case 'export': onExport(d); break;
         default: break;
       }
     } catch (err) {
@@ -139,10 +181,16 @@
   var x2tPromise = null;
   function loadX2t() {
     if (x2tPromise) return x2tPromise;
-    x2tPromise = new Promise(function (resolve, reject) {
+    var started = new Promise(function (resolve, reject) {
       var mod = window.Module = {};
       mod['print'] = function () {};
       mod['printErr'] = function () {};
+      mod['onAbort'] = function (what) {
+        // A stopped x2t (e.g. out of memory on a large file) cannot be used again: the next open, save or export
+        // starts a fresh one (19 Dec 2026). The open file's pictures are kept in mediaFiles for it.
+        if (x2tPromise === started) x2tPromise = null;
+        reject(new Error('x2t stopped: ' + what));
+      };
       mod['onRuntimeInitialized'] = function () {
         try {
           var fs = window.Module['FS'];
@@ -158,7 +206,9 @@
       s.onerror = function () { reject(new Error('x2t not loaded')); };
       document.head.appendChild(s);
     });
-    return x2tPromise;
+    x2tPromise = started;
+    started.catch(function () { if (x2tPromise === started) x2tPromise = null; });
+    return started;
   }
 
   function x2tClear(x2t) {
@@ -178,7 +228,8 @@
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
-  function x2tConvert(x2t, from, to) {
+  // extra (optional): more x2t parameters as XML elements (PDF: formats, fonts; CSV: encoding, delimiter).
+  function x2tConvert(x2t, from, to, extra) {
     var fs = x2t['FS'];
     var params = '<?xml version="1.0" encoding="utf-8"?>' +
       '<TaskQueueDataConvert xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" ' +
@@ -186,7 +237,7 @@
       '<m_sFileFrom>' + xmlEscape(from) + '</m_sFileFrom>' +
       '<m_sThemeDir>/working/themes</m_sThemeDir>' +
       '<m_sFileTo>' + xmlEscape(to) + '</m_sFileTo>' +
-      '<m_bIsNoBase64>false</m_bIsNoBase64>' +
+      (extra || '<m_bIsNoBase64>false</m_bIsNoBase64>') +
       '</TaskQueueDataConvert>';
     fs.writeFile('/working/params.xml', params);
     var code = x2t['ccall']('main1', 'number', ['string'], ['/working/params.xml']);
@@ -227,6 +278,8 @@
     if (!buf || !buf.length || !kind) throw new Error('not a file Hetu Office opens');
     state = 'opening';
     var title = String(name).slice(0, 200);
+    docName = title;
+    pdfBytes = kind.x2t ? null : buf.slice();
 
     var prepared = kind.x2t ? loadX2t().then(function (x2t) {
       x2tClear(x2t);
@@ -240,7 +293,9 @@
       try { media = fs.readdir('/working/media'); } catch (e) { media = []; }
       media.forEach(function (m) {
         if (m === '.' || m === '..') return;
-        urls['media/' + m] = blobUrl(fs.readFile('/working/media/' + m), mimeOf(m));
+        var pic = fs.readFile('/working/media/' + m);
+        mediaFiles['media/' + m] = pic; // kept: a fresh x2t (after one stopped) needs them for the next save
+        urls['media/' + m] = blobUrl(pic, mimeOf(m));
       });
       try { fs.unlink('/working/Editor.bin'); } catch (e) { /* ignore */ }
       return urls;
@@ -249,7 +304,7 @@
     prepared.then(function (urls) {
       if (state !== 'opening') return;
       server.urls = urls;
-      startEditor(title);
+      startEditor(title, urls);
     }).catch(function (err) {
       state = 'idle';
       fail('open', err);
@@ -277,7 +332,7 @@
     return Array.prototype.map.call(a, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
   }
 
-  function startEditor(title) {
+  function startEditor(title, urls) {
     var key = 'hetu-' + randomId();
     server.reset();
     editor = new window.DocsAPI.DocEditor('hetu-editor', {
@@ -289,6 +344,9 @@
         title: title,
         // Not fetched: the stand-in server hands over the converted file (blob: address) itself.
         url: 'hetu-local:' + key,
+        // A PDF: the editor first reads its start (is it a form?) from here, in this browser, instead of asking the
+        // document server for it (19 Dec 2026). Office files have none: the stand-in server hands them over.
+        directUrl: (urls && urls['origin.pdf']) || undefined,
         fileType: fileExt,
         key: key,
         permissions: {
@@ -298,8 +356,9 @@
           fillForms: kind.mode === 'edit',
           modifyFilter: true,
           modifyContentControl: true,
-          download: false,
-          print: false,
+          // 19 Dec 2026: File > Download as and Print are on; the copies go to the app (HetuOfficeDownloadAs).
+          download: true,
+          print: true,
           copy: true,
           chat: false,
           protect: false
@@ -329,7 +388,9 @@
         }
       },
       events: {
+        onAppReady: function () { watchKeys(); },
         onDocumentReady: function () {
+          watchKeys();
           if (state !== 'opening') return;
           state = 'open';
           dirty = false;
@@ -424,6 +485,9 @@
   function onClose() {
     state = 'closed';
     editorModified = false;
+    endExport('closed');
+    busySeqs = {};
+    pdfBytes = null;
     try { if (editor) editor.destroyEditor(); } catch (e) { /* ignore */ }
     editor = null;
     blobUrls.forEach(function (u) { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } });
@@ -433,6 +497,359 @@
     if (x2tPromise) x2tPromise.then(x2tClear, function () {});
     wipeStorage();
   }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Export, PDF and print (19 Dec 2026). Every copy is made here, with x2t, and moved to the app ("exported"). The
+  // editor's own File > Download as and Print come here through window.HetuOfficeDownloadAs (patches/sdkjs/0002); the
+  // app's "export" request asks the editor for the same thing, so both give the same file.
+  function frameWindow() {
+    var frame = document.querySelector('iframe[name="frameEditor"]');
+    return (frame && frame.contentWindow) || null;
+  }
+
+  function cleanId(v) {
+    return typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : '';
+  }
+
+  function exportName(format) {
+    var base = String(docName || 'document').replace(/\.[A-Za-z0-9]{1,5}$/, '') || 'document';
+    return base + '.' + format;
+  }
+
+  function canExport(format) {
+    return !!(kind && EXPORTS[fileExt] && EXPORTS[fileExt].indexOf(format) >= 0);
+  }
+
+  // Ends the app's pending request: with the result's id, or (result null) answered "busy"/"closed".
+  function endExport(reasonIfFailed) {
+    var p = pendingExport;
+    pendingExport = null;
+    if (!p) return null;
+    clearTimeout(p.timer);
+    if (reasonIfFailed === 'busy') busySeqs[p.seq] = true;
+    if (reasonIfFailed) {
+      post('exportFailed', { id: p.id, purpose: p.purpose, format: p.format, reason: reasonIfFailed });
+      return null;
+    }
+    return p;
+  }
+
+  function onExport(d) {
+    var id = cleanId(d.id);
+    var purpose = d.purpose === 'print' ? 'print' : 'download';
+    var format = purpose === 'print' ? 'pdf' : String(d.format || '').toLowerCase();
+    var no = function (reason) { post('exportFailed', { id: id, purpose: purpose, format: format, reason: reason }); };
+    if (state !== 'open') return no('closed');
+    if (!FORMATS[format] || !canExport(format)) return no('format');
+    if (pendingExport || exporting || saving) return no('busy');
+    if (!kind.x2t) {
+      // A PDF opened for viewing: it is already the file.
+      deliver({ id: id, purpose: purpose, format: 'pdf' }, pdfBytes.slice());
+      return undefined;
+    }
+    var w = frameWindow();
+    var api = editorApi();
+    if (!w || !w.Asc || !api) return no('busy');
+    // The editor ignores Download as / Print while it is busy with something else: say so at once.
+    try { if (typeof api.isLongAction === 'function' && api.isLongAction()) return no('busy'); } catch (e) { /* ignore */ }
+    var seq = ++exportSeq;
+    pendingExport = { id: id, format: format, purpose: purpose, seq: seq,
+      timer: setTimeout(function () { endExport('busy'); }, EXPORT_WAIT) };
+    try {
+      // A spreadsheet cell being typed in is finished first (as Enter would).
+      try { if (typeof api.asc_closeCellEditor === 'function') api.asc_closeCellEditor(); } catch (e) { /* ignore */ }
+      var opts = new w.Asc.asc_CDownloadOptions(purpose === 'print' ? null : FORMATS[format].code);
+      opts['hetuSeq'] = seq;
+      if (purpose === 'print') {
+        api.asc_Print(opts);
+      } else {
+        if (format === 'csv') opts.asc_setAdvancedOptions(new w.Asc.asc_CTextOptions(46, 4)); // UTF-8, comma
+        api.asc_DownloadAs(opts);
+      }
+    } catch (err) {
+      if (window.console) console.error('Hetu Office:', 'export', err);
+      endExport('convert');
+    }
+    return undefined;
+  }
+
+  // The patched editor hands over "Download as" / "Print" here. req: { c, outputformat, title, codepage, delimiter,
+  // delimiterChar, nobase64, isPrint, printPages, hetuSeq }; data: the editor's file (its own format) or, for PDF, its print
+  // drawing.
+  // Returns true (taken); done(true) when the copy went to the app, done(false) shows the editor's error message.
+  window.HetuOfficeDownloadAs = function (req, data, done) {
+    var finish = function (ok) { try { done(ok === true); } catch (e) { /* editor gone */ } };
+    req = req || {};
+    var format = null;
+    for (var f in FORMATS) if (FORMATS[f].code === req.outputformat) format = f;
+    var purpose = req.isPrint ? 'print' : 'download';
+    var seq = typeof req.hetuSeq === 'number' ? req.hetuSeq : 0;
+    if (seq && busySeqs[seq]) {
+      // The copy of an app request already answered "busy": not handed to the app.
+      delete busySeqs[seq];
+      finish(true);
+      return true;
+    }
+    var p = seq && pendingExport && pendingExport.seq === seq ? endExport(null) : null;
+    var job = { id: p ? p.id : '', purpose: purpose, format: format || String(req.outputformat) };
+    var failed = function (reason, err) {
+      if (err && window.console) console.error('Hetu Office:', 'export', err);
+      post('exportFailed', { id: job.id, purpose: job.purpose, format: job.format, reason: reason });
+      finish(false);
+    };
+    if (state !== 'open') { failed('closed'); return true; }
+    if (!format || !canExport(format) || (purpose === 'print' && format !== 'pdf')) { failed('format'); return true; }
+    if (req.c !== 'save' && req.c !== 'savefromorigin') { failed('format'); return true; }
+    // The print panel's page range (Word, PowerPoint, a viewed PDF; a spreadsheet lays out its own range).
+    var pages = format === 'pdf' && kind.documentType !== 'cell' ? printPages(req.printPages) : '';
+    if (!kind.x2t && !pages) { deliver(job, pdfBytes.slice()); finish(true); return true; }
+    if (kind.x2t && (data === null || data === undefined || !data.length)) { failed('convert'); return true; }
+    exporting += 1;
+    var over = false;
+    var timer = setTimeout(function () {
+      if (over) return;
+      over = true;
+      exporting -= 1;
+      failed('convert', new Error('conversion took too long'));
+    }, CONVERT_WAIT);
+    var work = kind.x2t ? convertCopy(format, req, data) : Promise.resolve(pdfBytes.slice());
+    work.then(function (bytes) {
+      return pages ? keepPages(bytes, pages) : bytes;
+    }).then(function (bytes) {
+      if (over) return;
+      deliver(job, bytes);
+      finish(true);
+    }, function (err) {
+      if (!over) failed('convert', err);
+    }).then(function () {
+      if (over) return;
+      over = true;
+      clearTimeout(timer);
+      exporting -= 1;
+    });
+    return true;
+  };
+
+  function deliver(job, bytes) {
+    var copy = bytes.buffer.byteLength === bytes.byteLength && bytes.byteOffset === 0 ? bytes.buffer : bytes.slice().buffer;
+    post('exported', {
+      id: job.id,
+      purpose: job.purpose,
+      format: job.format,
+      name: exportName(job.format),
+      mime: FORMATS[job.format].mime,
+      bytes: copy
+    }, [copy]);
+  }
+
+  // "2-3", "1,4-" (as the print panel gives it; "current" is already a number there); "" = every page.
+  function printPages(v) {
+    var pages = typeof v === 'string' ? v.replace(/\s+/g, '') : '';
+    return pages.length <= 200 && /^\d+(-\d*)?(,\d+(-\d*)?)*$/.test(pages) ? pages : '';
+  }
+
+  // A PDF with only the chosen pages: x2t PDF -> PDF with the page range (as ONLYOFFICE's converter prints a range).
+  function keepPages(bytes, pages) {
+    return loadX2t().then(function (x2t) {
+      var fs = x2t['FS'];
+      if (state !== 'open') throw new Error('closed');
+      fs.writeFile('/working/pages-in.pdf', bytes);
+      try {
+        return x2tConvert(x2t, '/working/pages-in.pdf', '/working/pages-out.pdf',
+          '<m_nFormatFrom>' + FORMATS.pdf.code + '</m_nFormatFrom>' +
+          '<m_nFormatTo>' + FORMATS.pdf.code + '</m_nFormatTo>' +
+          '<m_sJsonParams>' + xmlEscape(JSON.stringify({ printPages: pages })) + '</m_sJsonParams>' +
+          '<m_bIsNoBase64>true</m_bIsNoBase64>');
+      } finally {
+        try { fs.unlink('/working/pages-in.pdf'); } catch (e) { /* ignore */ }
+        try { fs.unlink('/working/pages-out.pdf'); } catch (e) { /* ignore */ }
+      }
+    });
+  }
+
+  // x2t: the editor's file -> docx/xlsx/pptx/csv, or its print drawing -> PDF (with the fonts it used).
+  function convertCopy(format, req, data) {
+    var fontsReady = format === 'pdf' ? loadFonts(data) : Promise.resolve([]);
+    return Promise.all([loadX2t(), fontsReady]).then(function (r) {
+      var x2t = r[0];
+      var fs = x2t['FS'];
+      if (state !== 'open') throw new Error('closed');
+      Object.keys(mediaFiles).forEach(function (m) {
+        try { fs.writeFile('/working/' + m, mediaFiles[m]); } catch (e) { /* ignore */ }
+      });
+      var input = format === 'pdf' ? '/working/print.bin' : '/working/export.bin';
+      var out = '/working/export.' + format;
+      var extra;
+      if (format === 'pdf') {
+        r[1].forEach(function (font) {
+          try { fs.writeFile('/working/fonts/' + font.name, font.bytes); } catch (e) { /* ignore */ }
+        });
+        extra = '<m_nFormatFrom>' + CANVAS_PDF + '</m_nFormatFrom>' +
+          '<m_nFormatTo>' + FORMATS.pdf.code + '</m_nFormatTo>' +
+          '<m_sFontDir>/working/fonts/</m_sFontDir>' +
+          '<m_sTitle>' + xmlEscape(exportName('pdf')) + '</m_sTitle>' +
+          '<m_bIsNoBase64>' + (typeof data === 'string' ? 'false' : 'true') + '</m_bIsNoBase64>';
+      } else if (format === 'csv') {
+        // UTF-8 (46) or UTF-16 LE/BE (48/49): the encodings this x2t writes itself (patches/x2t/0001); any other
+        // choice in the editor's CSV dialog becomes UTF-8, never a file with damaged letters.
+        var cp = [46, 48, 49].indexOf(req.codepage) >= 0 ? req.codepage : 46;
+        var delim = typeof req.delimiter === 'number' && req.delimiter >= 0 ? req.delimiter : 4; // comma
+        extra = '<m_nFormatTo>' + FORMATS.csv.code + '</m_nFormatTo>' + // x2t does not tell CSV from its name
+          '<m_nCsvTxtEncoding>' + cp + '</m_nCsvTxtEncoding>' +
+          '<m_nCsvDelimiter>' + delim + '</m_nCsvDelimiter>' +
+          (typeof req.delimiterChar === 'string' && req.delimiterChar.length === 1
+            ? '<m_nCsvDelimiterChar>' + xmlEscape(req.delimiterChar) + '</m_nCsvDelimiterChar>' : '') +
+          '<m_bIsNoBase64>false</m_bIsNoBase64>';
+      }
+      // A copy made in this page (the editor's array belongs to its own frame).
+      fs.writeFile(input, typeof data === 'string' ? data : new Uint8Array(data));
+      try {
+        return x2tConvert(x2t, input, out, extra);
+      } finally {
+        try { fs.unlink(input); } catch (e) { /* ignore */ }
+        try { fs.unlink(out); } catch (e) { /* ignore */ }
+      }
+    });
+  }
+
+  // The font files the print drawing uses (the document's fonts and any fallback the editor picked, e.g. Arabic or
+  // Devanagari), fetched again from this editor's own fonts folder. The drawing names its fonts ("font name"
+  // commands); this editor's AllFonts.js maps a name to its files (regular, italic, bold, bold italic). The served
+  // copies are lightly scrambled (first 32 bytes, as ONLYOFFICE serves them); x2t needs the plain font file.
+  var FONT_KEY = [0xA0, 0x66, 0xD6, 0x20, 0x14, 0x96, 0x47, 0xFA, 0x95, 0x69, 0xB8, 0x50, 0xB0, 0x41, 0x49, 0x48];
+  function isFontFile(b) {
+    if (!b || b.length < 12) return false;
+    var tag = String.fromCharCode(b[0], b[1], b[2], b[3]);
+    return (b[0] === 0 && b[1] === 1 && b[2] === 0 && b[3] === 0) || tag === 'true' || tag === 'OTTO' || tag === 'ttcf';
+  }
+  function plainFont(bytes) {
+    if (isFontFile(bytes)) return bytes;
+    var b = bytes.slice();
+    for (var i = 0; i < Math.min(32, b.length); i++) b[i] ^= FONT_KEY[i % 16];
+    return isFontFile(b) ? b : null;
+  }
+  var FONT_NAME_CMD = 41; // ctFontName in the editor's drawing: then a 16-bit length and UTF-16LE characters
+  var fontTable = null; // font name -> file ids, from this editor's sdkjs/common/AllFonts.js
+  function fontFilesByName() {
+    if (fontTable) return Promise.resolve(fontTable);
+    return fetch(new URL('sdkjs/common/AllFonts.js', BASE).href, { credentials: 'same-origin' }).then(function (r) {
+      if (!r.ok) throw new Error('fonts list ' + r.status);
+      return r.text();
+    }).then(function (text) {
+      // Read as data (never run): window["__fonts_files"] = [ids]; window["__fonts_infos"] = [[name, file, face,
+      // italic file, face, bold file, face, bold italic file, face], ...];
+      var files = JSON.parse(/window\["__fonts_files"\]\s*=\s*(\[[\s\S]*?\]);/.exec(text)[1]);
+      var infos = JSON.parse(/window\["__fonts_infos"\]\s*=\s*(\[[\s\S]*?\]\s*\]);/.exec(text)[1]);
+      var table = Object.create(null);
+      infos.forEach(function (info) {
+        var ids = [];
+        [1, 3, 5, 7].forEach(function (k) {
+          var id = files[info[k]];
+          if (typeof id === 'string' && /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/.test(id) && ids.indexOf(id) < 0) ids.push(id);
+        });
+        if (typeof info[0] === 'string') table[info[0]] = ids;
+      });
+      fontTable = table;
+      return table;
+    });
+  }
+  function drawingBytes(data) {
+    if (typeof data !== 'string') return new Uint8Array(data);
+    try {
+      var bin = atob(data);
+      var b = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
+      return b;
+    } catch (e) { return new Uint8Array(0); }
+  }
+  // The font names in the drawing. A byte that only looks like the command gives a name not in the table: ignored.
+  // Not covered (rare): fonts embedded in the document (not in AllFonts.js) and the symbol fonts of form check boxes
+  // (written without the command); x2t then uses a fallback font for them.
+  function drawingFontNames(b, table) {
+    var names = [];
+    for (var i = 0; i + 3 < b.length; i++) {
+      if (b[i] !== FONT_NAME_CMD) continue;
+      var n = b[i + 1] | (b[i + 2] << 8);
+      if (n < 1 || n > 128 || i + 3 + 2 * n > b.length) continue;
+      var s = '';
+      for (var k = 0; k < n; k++) s += String.fromCharCode(b[i + 3 + 2 * k] | (b[i + 4 + 2 * k] << 8));
+      if (table[s] && names.indexOf(s) < 0) names.push(s);
+    }
+    return names;
+  }
+  function loadFonts(data) {
+    return fontFilesByName().then(function (table) {
+      var ids = [];
+      drawingFontNames(drawingBytes(data), table).forEach(function (name) {
+        table[name].forEach(function (id) { if (ids.indexOf(id) < 0) ids.push(id); });
+      });
+      return ids;
+    }).then(fetchFonts); // no font list: the export fails ("convert") rather than giving a PDF without its text
+  }
+  function fetchFonts(ids) {
+    return Promise.all(ids.map(function (id) {
+      if (fontBytes[id]) return Promise.resolve({ name: id + '.ttf', bytes: fontBytes[id] });
+      return fetch(new URL('fonts/' + id, BASE).href, { credentials: 'same-origin' }).then(function (r) {
+        if (!r.ok) throw new Error('font ' + r.status);
+        return r.arrayBuffer();
+      }).then(function (ab) {
+        var plain = plainFont(new Uint8Array(ab));
+        if (!plain) return null;
+        fontBytes[id] = plain;
+        return { name: id + '.ttf', bytes: plain };
+      }).catch(function () { return null; });
+    })).then(function (list) { return list.filter(Boolean); });
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Keys (19 Dec 2026). Ctrl+S / Cmd+S asks the app to save (requestSave); the browser's Save dialog is blocked.
+  // Ctrl+P is the editor's own print (its print panel, then "exported" with purpose "print"); only when nothing in
+  // the editor took it does the bridge start the print itself. F5 and Ctrl+R the editor does not use are blocked (they
+  // would reload the page). The other Office keys are the editor's own (docs/SHORTCUTS.md).
+  var lastSaveKey = 0;
+  // The letter of the key, on any keyboard layout: e.key when it is a Latin letter (QWERTY, AZERTY ...), otherwise
+  // the physical key (Russian, Arabic, Hindi layouts give another letter in e.key).
+  function isKey(e, letter, code) {
+    var k = String(e.key || '').toLowerCase();
+    if (/^[a-z]$/.test(k)) return k === letter;
+    return e.code === 'Key' + letter.toUpperCase() || e.keyCode === code;
+  }
+  function onKeyFirst(e) {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || !isKey(e, 's', 83)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.repeat || state !== 'open' || !kind || !kind.x2t) return;
+    var now = Date.now();
+    if (now - lastSaveKey < 800) return;
+    lastSaveKey = now;
+    post('requestSave');
+  }
+  function onKeyLast(e) {
+    if (e.defaultPrevented) return;
+    // F5 / Ctrl+R / Cmd+R that the editor did not use (Word's "Go to", PowerPoint's slide show, Excel's fill right)
+    // would reload the whole Hetu page and lose the unsaved changes: blocked.
+    if (e.key === 'F5' || e.keyCode === 116 || ((e.ctrlKey || e.metaKey) && !e.altKey && isKey(e, 'r', 82))) {
+      e.preventDefault();
+      return;
+    }
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || !isKey(e, 'p', 80)) return;
+    e.preventDefault();
+    if (!e.repeat && state === 'open') startPrint();
+  }
+  function startPrint() {
+    if (pendingExport || exporting) return;
+    onExport({ purpose: 'print' });
+  }
+  function watch(w) {
+    try {
+      if (!w || w.__hetuOfficeKeys) return;
+      w.__hetuOfficeKeys = true;
+      w.addEventListener('keydown', onKeyFirst, true);
+      w.addEventListener('keydown', onKeyLast, false);
+    } catch (e) { /* not this page's frame */ }
+  }
+  function watchKeys() { watch(frameWindow()); }
+  watch(window);
 
   // ---------------------------------------------------------------------------------------------------------------
   // The stand-in document server (one user, this browser only). It answers like ONLYOFFICE DocumentServer 9.3
@@ -575,8 +992,15 @@
     openDocument: function (message) {
       if (!message) return;
       var self = this;
+      if (message.c === 'pathurl' && pdfBytes && state === 'open') {
+        // A PDF opened for viewing, File > Download: the file itself goes to the app (as "exported"); the editor gets
+        // no answer, so it neither downloads nor shows an error (it started no action for this).
+        deliver({ id: '', purpose: 'download', format: 'pdf' }, pdfBytes.slice());
+        return;
+      }
       if (message.c !== 'imgurls') {
-        // Download-as, print, passwords etc. need the real server: answered "not possible" so the editor goes on.
+        // Other server requests (passwords, reopen, ...) need the real server: answered "not possible" so the editor
+        // goes on. Download as and Print do not come here (patches/sdkjs/0002, HetuOfficeDownloadAs).
         this.send({ type: 'documentOpen', data: { type: String(message.c || ''), status: 'err', data: '-1' } });
         return;
       }

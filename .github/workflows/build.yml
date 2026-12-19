@@ -1,10 +1,14 @@
 # Builds the Hetu Office editor from source: the pinned ONLYOFFICE versions (UPSTREAM.env) + our patch + the bridge.
 # The result is the workflow artifact "hetu-office-editor-site" and a release v<ONLYOFFICE version>-hetu.<run>
 # (a .tar.gz of the site and its SHA-256), which the Hetu app's deploy takes by tag and checks.
+# 19 Dec 2026: also on every pull request to main (the same build and checks; the release step runs only on main),
+# plus the bridge's message tests (tests/).
 name: Build Hetu Office editor
 
 on:
   push:
+    branches: [main]
+  pull_request:
     branches: [main]
   workflow_dispatch:
 
@@ -16,6 +20,46 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  tests:
+    name: Bridge tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+      - name: Bridge message tests
+        run: node --test tests/bridge.test.mjs
+      - name: Our patches apply to the pinned sdkjs
+        run: |
+          set -euo pipefail
+          SDKJS_COMMIT=$(grep '^SDKJS_COMMIT=' UPSTREAM.env | cut -d= -f2)
+          git init -q sdkjs
+          git -C sdkjs remote add origin https://github.com/ONLYOFFICE/sdkjs.git
+          git -C sdkjs fetch -q --depth 1 origin "$SDKJS_COMMIT"
+          git -C sdkjs checkout -q FETCH_HEAD
+          for p in patches/sdkjs/*.patch; do git -C sdkjs apply --check --verbose "$GITHUB_WORKSPACE/$p"; done
+      - name: Our web-apps patch applies to the pinned web-apps (only the files it changes)
+        run: |
+          set -euo pipefail
+          WEBAPPS_COMMIT=$(grep '^WEBAPPS_COMMIT=' UPSTREAM.env | cut -d= -f2)
+          for f in $(grep -h '^+++ b/' patches/web-apps/*.patch | cut -c7- | sort -u); do
+            mkdir -p "web-apps-check/$(dirname "$f")"
+            curl -fsSL -o "web-apps-check/$f" "https://raw.githubusercontent.com/ONLYOFFICE/web-apps/$WEBAPPS_COMMIT/$f"
+          done
+          git -C web-apps-check init -q
+          for p in patches/web-apps/*.patch; do git -C web-apps-check apply --check --verbose "$GITHUB_WORKSPACE/$p"; done
+      - name: Our x2t patch applies to the pinned x2t (only the file it changes, stored as upstream has it)
+        run: |
+          set -euo pipefail
+          X2T_WASM_COMMIT=$(grep '^X2T_WASM_COMMIT=' UPSTREAM.env | cut -d= -f2)
+          mkdir -p x2t-check/core/UnicodeConverter
+          curl -fsSL -o x2t-check/core/UnicodeConverter/UnicodeConverter.cpp \
+            "https://raw.githubusercontent.com/cryptpad/onlyoffice-x2t-wasm/$X2T_WASM_COMMIT/core/UnicodeConverter/UnicodeConverter.cpp"
+          git -C x2t-check init -q
+          for p in patches/x2t/*.patch; do git -C x2t-check apply --check --verbose "$GITHUB_WORKSPACE/$p"; done
+
   x2t:
     name: Converter x2t (WebAssembly)
     runs-on: ubuntu-24.04
@@ -29,7 +73,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: x2t-out
-          key: x2t-wasm-${{ env.X2T_WASM_COMMIT }}-v1
+          key: x2t-wasm-${{ env.X2T_WASM_COMMIT }}-${{ hashFiles('patches/x2t/**') }}-v1
       - name: Free disk space (the build needs ~30 GB)
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -44,6 +88,8 @@ jobs:
           git -C x2t-src fetch -q --depth 1 origin "$X2T_WASM_COMMIT"
           git -C x2t-src checkout -q FETCH_HEAD
           test "$(git -C x2t-src rev-parse HEAD)" = "$X2T_WASM_COMMIT"
+          # Our changes to x2t (patches/x2t): UTF-8 / UTF-16 text (CSV) without ICU in WebAssembly.
+          for p in "$GITHUB_WORKSPACE"/patches/x2t/*.patch; do git -C x2t-src apply --verbose "$p"; done
           cd x2t-src
           DOCKER_BUILDKIT=1 docker build --progress=plain --target output -o ../x2t-out .
       - name: Check
@@ -51,6 +97,11 @@ jobs:
           ls -l x2t-out
           test -s x2t-out/x2t.js && test -s x2t-out/x2t.wasm
           grep -q main1 x2t-out/x2t.js
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+      - name: CSV keeps Arabic and Hindi (UTF-8)
+        run: node tools/x2t-smoke.cjs x2t-out tests/fixtures/unicode.xlsx
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: x2t
@@ -93,6 +144,13 @@ jobs:
             "$DS/server/tools/allthemesgen" --converter-dir="$BIN" --src="$DS/sdkjs/slide/themes" --output=/out/sdkjs/common/Images --postfix=android --params=280,224
             rm -f /out/fonts/*.gz /out/sdkjs/common/*.gz /out/sdkjs/common/Images/*.gz
             chmod -R a+rX /out
+            # 19 Dec 2026: PDF export and print embed the fonts the editor uses; the core-fonts must cover Latin,
+            # Arabic and Devanagari (Hindi). One font per script is required here (open font licences).
+            for f in LiberationSans-Regular.ttf NotoNaskhArabic-Regular.ttf Lohit-Devanagari.ttf; do
+              found=$(find "$DS/core-fonts" -name "$f" | head -1)
+              if [ -z "$found" ]; then echo "missing font $f"; exit 1; fi
+              echo "font for PDF: $found"
+            done
           '
           ls -l fonts-out/sdkjs/common fonts-out/sdkjs/common/Images | head -40
           echo "fonts: $(ls fonts-out/fonts | wc -l) files, $(du -sh fonts-out/fonts | cut -f1)"
@@ -130,7 +188,7 @@ jobs:
           }
           fetch sdkjs "$SDKJS_COMMIT"
           fetch web-apps "$WEBAPPS_COMMIT"
-      - name: Apply our patch
+      - name: Apply our patches
         run: |
           set -euo pipefail
           for p in hetu/patches/sdkjs/*.patch; do git -C src/sdkjs apply --verbose "$GITHUB_WORKSPACE/$p"; done
@@ -166,6 +224,10 @@ jobs:
           done
           for e in word cell slide; do test -s "src/sdkjs/deploy/sdkjs/$e/sdk-all-min.js"; done
           grep -l HetuOfficeSocketIO src/sdkjs/deploy/sdkjs/*/sdk-all*.js
+          grep -l HetuOfficeDownloadAs src/sdkjs/deploy/sdkjs/*/sdk-all*.js
+          for e in documenteditor spreadsheeteditor presentationeditor pdfeditor; do
+            grep -rlq HetuOfficeDownloadAs "src/web-apps/deploy/web-apps/apps/$e/main/" # the Download as formats patch
+          done
           mkdir -p notices/sdkjs notices/web-apps
           cp src/sdkjs/3DPARTY.md notices/sdkjs/ && cp src/web-apps/3DPARTY.md notices/web-apps/
           tar -C src/web-apps/deploy -cf parts.tar web-apps
@@ -179,12 +241,10 @@ jobs:
           retention-days: 7
 
   site:
-    name: Site, artifact and release
-    needs: [x2t, fonts, editor]
+    name: Site and artifact
+    needs: [tests, x2t, fonts, editor]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Read the pins
@@ -212,8 +272,31 @@ jobs:
             hetu-office-editor-${{ env.BUILD }}.tar.gz
             hetu-office-editor-${{ env.BUILD }}.tar.gz.sha256
           if-no-files-found: error
+
+  # 19 Dec 2026: the release is its own job, the only one that may write to the repo, and never on a pull request.
+  release:
+    name: Release
+    needs: [site]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Read the pins
+        run: |
+          set -euo pipefail
+          grep -E '^[A-Z0-9_]+=' UPSTREAM.env >> "$GITHUB_ENV"
+          V=$(grep '^ONLYOFFICE_VERSION=' UPSTREAM.env | cut -d= -f2)
+          B=$(grep '^ONLYOFFICE_BUILD=' UPSTREAM.env | cut -d= -f2)
+          echo "BUILD=${V}.${B}-hetu.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hetu-office-editor-site
+      - name: Check the artifact
+        run: sha256sum -c "hetu-office-editor-$BUILD.tar.gz.sha256"
       - name: Release
-        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
