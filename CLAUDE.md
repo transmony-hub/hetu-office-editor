@@ -6,8 +6,10 @@
 ## Where things are
 * `bridge/hetu/bridge.js`: the page the app frames. Its message list (both ways) is at the top of the file. The app
   side is `app/lib/platform/office_frame_web.dart` and `mgOffice` in `app/web/mg_web.js` of transmony-hub/mygalaxy.
-* `patches/sdkjs/`: our only changes to ONLYOFFICE's code (two hooks, each a no-op without the bridge).
+* `patches/sdkjs/`: our changes to the editor (two hooks, each a no-op without the bridge). `patches/x2t/`: our
+  change to the converter (UTF-8 / UTF-16 text without ICU, for CSV).
 * `tools/assemble.mjs`, `.github/workflows/build.yml`: build and checks. `tests/bridge.test.mjs`: bridge tests.
+  `tools/x2t-smoke.cjs`: checks a built x2t (CSV keeps Arabic and Hindi).
 
 ## Owner decisions
 * 10 Dec 2026: no document server; the server never sees document contents. No storage in the browser, no

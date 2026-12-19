@@ -37,6 +37,10 @@ leaves the browser.
     (`window.parent.HetuOfficeSocketIO`);
   * `0002-hetu-local-download-print.patch` (19 Dec 2026): in `common/apiBase.js`, `_downloadAsUsingServer()` hands
     "Download as" and "Print" to the bridge (`window.parent.HetuOfficeDownloadAs`) instead of a document server.
+* `patches/x2t/`: our change to the converter (19 Dec 2026). `0001-hetu-utf-csv.patch`: in
+  `core/UnicodeConverter/UnicodeConverter.cpp`, when ICU cannot convert (it cannot in the WebAssembly build), UTF-8
+  and UTF-16 text is written correctly instead of every character being cut to one byte (a CSV lost Arabic, Hindi and
+  every other non-Latin letter). `tools/x2t-smoke.cjs` checks the built x2t with `tests/fixtures/unicode.xlsx`.
 * `tests/bridge.test.mjs`: the bridge's message tests (origin checks, save, export, print, keys), run with
   `node --test tests/` (no packages needed).
 * `tools/assemble.mjs`: puts the built parts together. The editor's address sends a strict Content-Security-Policy
@@ -51,9 +55,9 @@ See [UPSTREAM.env](UPSTREAM.env):
 
 | Part | Source | Version |
 | --- | --- | --- |
-| Editor engine | github.com/ONLYOFFICE/sdkjs | `v9.3.0.140` (33521f0c) + our patch |
+| Editor engine | github.com/ONLYOFFICE/sdkjs | `v9.3.0.140` (33521f0c) + our patches |
 | Editor screens | github.com/ONLYOFFICE/web-apps | `v9.3.0.140` (1dbf9a56) |
-| Converter x2t | github.com/cryptpad/onlyoffice-x2t-wasm (ONLYOFFICE core `v9.3.0.140` with the changes to compile it to WebAssembly, by the CryptPad team, AGPL v3) | 96886ff1 |
+| Converter x2t | github.com/cryptpad/onlyoffice-x2t-wasm (ONLYOFFICE core `v9.3.0.140` with the changes to compile it to WebAssembly, by the CryptPad team, AGPL v3) | 96886ff1 + our patch |
 | Font list and previews | ONLYOFFICE's own tools in the official image `onlyoffice/documentserver:9.3.0` (pinned by digest), from the fonts of github.com/ONLYOFFICE/core-fonts only | 9.3.0 |
 
 ## Build
@@ -61,8 +65,9 @@ See [UPSTREAM.env](UPSTREAM.env):
 `.github/workflows/build.yml` (GitHub Actions, Ubuntu) builds everything from source on every push to `main` and on every
 pull request (the same build and checks, plus the bridge tests; only `main` makes a release):
 
-1. **x2t**: the Dockerfile of onlyoffice-x2t-wasm at the pinned commit (`docker build --target output`), cached by
-   commit;
+1. **x2t**: the Dockerfile of onlyoffice-x2t-wasm at the pinned commit with `patches/x2t` applied
+   (`docker build --target output`), cached by commit and patches; then `tools/x2t-smoke.cjs` (a spreadsheet with
+   Arabic and Hindi text must give the same text in a UTF-8 CSV);
 2. **fonts**: `allfontsgen` and `allthemesgen` from the pinned DocumentServer image, over the core-fonts only;
 3. **editor**: web-apps and sdkjs at the pinned commits, our patches applied, built with ONLYOFFICE's own Grunt builds
    (`grunt` in `web-apps/build`, `grunt --level=ADVANCED` in `sdkjs/build`), as ONLYOFFICE's build_tools do;

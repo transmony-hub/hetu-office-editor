@@ -21,6 +21,15 @@ const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 // A plain TrueType file start (00 01 00 00) and the same file as the editor's server scrambles it.
 const PLAIN_FONT = Uint8Array.from({ length: 64 }, (_, i) => (i < 4 ? [0, 1, 0, 0][i] : i));
 const SERVED_FONT = PLAIN_FONT.map((b, i) => (i < 32 ? b ^ FONT_KEY[i % 16] : b));
+// The editor's font list (sdkjs/common/AllFonts.js, as served): file ids, and per font name its files
+// (regular, italic, bold, bold italic; -1 = none).
+const ALL_FONTS_JS = '\uFEFFwindow["__all_fonts_js_version__"] = 2;\n\nwindow["__fonts_files"] = [\n"000",\n"001",\n"002"\n];\n' +
+  'window["__fonts_infos"] = [\n["Liberation Sans",1,0,-1,-1,1,0,-1,-1],\n["Other Font",2,0,-1,-1,-1,-1,-1,-1]\n];\n' +
+  'window["__fonts_ranges"] = [];\n';
+// A print drawing that names "Liberation Sans" (font name command 41, 16-bit length, UTF-16LE), then some drawing.
+const FONT_NAME = 'Liberation Sans';
+const PRINT_DRAWING = Uint8Array.from([202, 41, FONT_NAME.length, 0,
+  ...[...FONT_NAME].flatMap((c) => [c.charCodeAt(0), 0]), 42, 16, 0, 0, 0, 80, 1, 0, 65, 0]);
 
 function fakeFS() {
   const files = new Map();
@@ -47,6 +56,7 @@ function setup({ fileName = 'report.docx', x2tFails = false } = {}) {
   const listeners = { message: [] };
   const conversions = []; // x2t params.xml of each conversion
   const editorCalls = []; // calls the bridge made on the fake editor
+  const fetched = []; // addresses the bridge fetched
   const fs = fakeFS();
   let editorConfig = null;
 
@@ -61,12 +71,6 @@ function setup({ fileName = 'report.docx', x2tFails = false } = {}) {
       },
       asc_CTextOptions: function (codePage, delimiter) { this.codePage = codePage; this.delimiter = delimiter; }
     },
-    AscFonts: {
-      g_font_files: [
-        { GetID: () => '001', GetStatus: () => 0 }, // loaded: goes to x2t
-        { GetID: () => '002', GetStatus: () => -1 } // not used: left out
-      ]
-    },
     addEventListener(type, fn, capture) { frameListeners.push({ type, fn, capture: !!capture }); }
   };
   // The patched editor: Download as / Print hand the file to window.HetuOfficeDownloadAs (patches/sdkjs/0002).
@@ -80,7 +84,7 @@ function setup({ fileName = 'report.docx', x2tFails = false } = {}) {
       editorCalls.push({ downloadAs: opts.fileType, advanced: opts.advancedOptions });
       const req = { c: 'save', outputformat: opts.fileType, title: 'x', nobase64: true, isPrint: false };
       if (opts.advancedOptions) { req.codepage = opts.advancedOptions.codePage; req.delimiter = opts.advancedOptions.delimiter; }
-      const data = opts.fileType === 0x0201 ? new Uint8Array([9, 9, 9]) : new Uint8Array([1, 2, 3]);
+      const data = opts.fileType === 0x0201 ? PRINT_DRAWING.slice() : new Uint8Array([1, 2, 3]);
       win.HetuOfficeDownloadAs(req, data, (ok) => { api.lastDone = ok; });
     },
     asc_Print() {
@@ -134,12 +138,15 @@ function setup({ fileName = 'report.docx', x2tFails = false } = {}) {
     },
     fetch: async (url) => {
       const u = String(url);
+      fetched.push(u);
+      if (u === EDITOR + '/v/b1/sdkjs/common/AllFonts.js') return { ok: true, text: async () => ALL_FONTS_JS };
       if (u === EDITOR + '/v/b1/fonts/001') return { ok: true, arrayBuffer: async () => SERVED_FONT.slice().buffer };
       return { ok: false, status: 404 };
     },
     URL,
     Blob,
     crypto: globalThis.crypto,
+    atob: globalThis.atob,
     setTimeout,
     clearTimeout,
     Promise,
@@ -183,7 +190,7 @@ function setup({ fileName = 'report.docx', x2tFails = false } = {}) {
   }
   const types = () => sent.map((s) => s.msg.type);
   const last = (type) => [...sent].reverse().find((s) => s.msg.type === type);
-  return { win, api, sent, fs, conversions, editorCalls, fromApp, key, open, types, last, get config() { return editorConfig; } };
+  return { win, api, sent, fs, conversions, editorCalls, fetched, fromApp, key, open, types, last, get config() { return editorConfig; } };
 }
 
 test('starts with "ready" to the allowed app addresses only, never "*"', () => {
@@ -253,7 +260,7 @@ test('export docx: the app gets "exported" with the file, moved not copied', asy
   assert.ok(!t.fs.files.has('/working/export.bin') && !t.fs.files.has('/working/export.docx'), 'nothing left in x2t');
 });
 
-test('export pdf: the print drawing goes to x2t with the editor\'s loaded fonts, unscrambled', async () => {
+test('export pdf: the print drawing goes to x2t with the fonts it names, unscrambled', async () => {
   const t = setup();
   await t.open();
   t.fromApp({ hetuOffice: 1, type: 'export', id: 'p', format: 'pdf' });
@@ -269,7 +276,9 @@ test('export pdf: the print drawing goes to x2t with the editor\'s loaded fonts,
   assert.match(xml, /<m_sFontDir>\/working\/fonts\/<\/m_sFontDir>/);
   assert.match(xml, /<m_bIsNoBase64>true<\/m_bIsNoBase64>/);
   assert.deepEqual([...t.fs.files.get('/working/fonts/001.ttf')], [...PLAIN_FONT]);
-  assert.ok(!t.fs.files.has('/working/fonts/002.ttf'), 'fonts the editor did not load are not fetched');
+  assert.ok(!t.fs.files.has('/working/fonts/002.ttf'), 'fonts the drawing does not name are not fetched');
+  assert.ok(!t.fetched.includes(EDITOR + '/v/b1/fonts/002'));
+  assert.ok(t.fetched.every((u) => u.startsWith(EDITOR + '/v/b1/')), 'only the editor\'s own files are fetched');
 });
 
 test('export csv: only for spreadsheets, UTF-8 and comma', async () => {
@@ -291,8 +300,24 @@ test('export csv: only for spreadsheets, UTF-8 and comma', async () => {
   assert.equal(call.downloadAs, 0x0104);
   assert.equal(call.advanced.codePage, 46);
   assert.equal(call.advanced.delimiter, 4);
-  assert.match(sheet.conversions.at(-1), /<m_nCsvTxtEncoding>46<\/m_nCsvTxtEncoding><m_nCsvDelimiter>4<\/m_nCsvDelimiter>/);
+  assert.match(sheet.conversions.at(-1), /<m_nFormatTo>260<\/m_nFormatTo><m_nCsvTxtEncoding>46<\/m_nCsvTxtEncoding><m_nCsvDelimiter>4<\/m_nCsvDelimiter>/);
   assert.ok(sheet.editorCalls.includes('closeCellEditor'), 'a cell being typed in is finished first');
+});
+
+test('CSV from the editor\'s own dialog: UTF-8 / UTF-16 kept, any other encoding becomes UTF-8', async () => {
+  const t = setup({ fileName: 'Budget.xlsx' });
+  await t.open();
+  const done = [];
+  const csv = (codepage) => t.win.HetuOfficeDownloadAs({ c: 'save', outputformat: 0x0104, codepage, delimiter: 2, nobase64: false, isPrint: false },
+    'XLSY;v2;0;', (ok) => done.push(ok));
+  csv(48);
+  await tick(5);
+  assert.match(t.conversions.at(-1), /<m_nCsvTxtEncoding>48<\/m_nCsvTxtEncoding><m_nCsvDelimiter>2<\/m_nCsvDelimiter>/);
+  csv(1251); // windows-1251: this x2t cannot write it
+  await tick(5);
+  assert.match(t.conversions.at(-1), /<m_nCsvTxtEncoding>46<\/m_nCsvTxtEncoding>/);
+  assert.deepEqual(done, [true, true]);
+  assert.equal(t.sent.filter((x) => x.msg.type === 'exported' && x.msg.format === 'csv').length, 2);
 });
 
 test('export: unknown formats and bad ids', async () => {
@@ -458,4 +483,14 @@ test('a PDF opened for viewing: the viewer\'s own Download hands the file to the
   assert.equal(m.msg.purpose, 'download');
   assert.deepEqual([...new Uint8Array(m.msg.bytes)], [37, 80, 68, 70]);
   assert.ok(!got.some((x) => x.type === 'documentOpen' && x.data && x.data.type === 'pathurl'), 'no answer to the viewer');
+});
+
+test('a PDF is read in this browser: the editor gets its blob: address (directUrl), never asks a server for it', async () => {
+  const pdf = setup({ fileName: 'scan.pdf' });
+  pdf.fromApp({ hetuOffice: 1, type: 'open', name: 'scan.pdf', bytes: new Uint8Array([37, 80, 68, 70]).buffer });
+  await tick(5);
+  assert.match(pdf.config.document.directUrl, /^blob:/);
+  const doc = setup();
+  await doc.open();
+  assert.equal(doc.config.document.directUrl, undefined, 'Office files are handed over by the stand-in server');
 });

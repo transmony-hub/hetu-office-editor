@@ -54,7 +54,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: x2t-out
-          key: x2t-wasm-${{ env.X2T_WASM_COMMIT }}-v1
+          key: x2t-wasm-${{ env.X2T_WASM_COMMIT }}-${{ hashFiles('patches/x2t/**') }}-v1
       - name: Free disk space (the build needs ~30 GB)
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -69,6 +69,8 @@ jobs:
           git -C x2t-src fetch -q --depth 1 origin "$X2T_WASM_COMMIT"
           git -C x2t-src checkout -q FETCH_HEAD
           test "$(git -C x2t-src rev-parse HEAD)" = "$X2T_WASM_COMMIT"
+          # Our changes to x2t (patches/x2t): UTF-8 / UTF-16 text (CSV) without ICU in WebAssembly.
+          for p in "$GITHUB_WORKSPACE"/patches/x2t/*.patch; do git -C x2t-src apply --verbose "$p"; done
           cd x2t-src
           DOCKER_BUILDKIT=1 docker build --progress=plain --target output -o ../x2t-out .
       - name: Check
@@ -76,6 +78,11 @@ jobs:
           ls -l x2t-out
           test -s x2t-out/x2t.js && test -s x2t-out/x2t.wasm
           grep -q main1 x2t-out/x2t.js
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+      - name: CSV keeps Arabic and Hindi (UTF-8)
+        run: node tools/x2t-smoke.cjs x2t-out tests/fixtures/unicode.xlsx
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: x2t

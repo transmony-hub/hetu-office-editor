@@ -28,8 +28,8 @@
  *        answer is not failed by a failed export.
  * 2. Converts the file in this browser with x2t (ONLYOFFICE core, compiled to WebAssembly): .docx/.xlsx/.pptx to the
  *    editor's own format on open, and back on save, export (also to PDF and CSV) and print. Nothing is uploaded
- *    anywhere. For a PDF the fonts the editor has loaded are fetched again from this address (they are its own files,
- *    from the browser's cache) and given to x2t.
+ *    anywhere. For a PDF the fonts the print drawing names are fetched again from this address (they are the editor's
+ *    own files, from the browser's cache) and given to x2t.
  * 3. Stands in for the ONLYOFFICE document server: the one upstream change (patches/sdkjs) makes the editor use
  *    window.parent.HetuOfficeSocketIO (below) instead of a network socket. It answers the editor the way a single-user
  *    server does (licence, auth, open, locks, save acknowledgements) and keeps nothing. The second change
@@ -289,7 +289,7 @@
     prepared.then(function (urls) {
       if (state !== 'opening') return;
       server.urls = urls;
-      startEditor(title);
+      startEditor(title, urls);
     }).catch(function (err) {
       state = 'idle';
       fail('open', err);
@@ -317,7 +317,7 @@
     return Array.prototype.map.call(a, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
   }
 
-  function startEditor(title) {
+  function startEditor(title, urls) {
     var key = 'hetu-' + randomId();
     server.reset();
     editor = new window.DocsAPI.DocEditor('hetu-editor', {
@@ -329,6 +329,9 @@
         title: title,
         // Not fetched: the stand-in server hands over the converted file (blob: address) itself.
         url: 'hetu-local:' + key,
+        // A PDF: the editor first reads its start (is it a form?) from here, in this browser, instead of asking the
+        // document server for it (19 Dec 2026). Office files have none: the stand-in server hands them over.
+        directUrl: (urls && urls['origin.pdf']) || undefined,
         fileType: fileExt,
         key: key,
         permissions: {
@@ -609,7 +612,7 @@
 
   // x2t: the editor's file -> docx/xlsx/pptx/csv, or its print drawing -> PDF (with the fonts it used).
   function convertCopy(format, req, data) {
-    var fontsReady = format === 'pdf' ? loadFonts() : Promise.resolve([]);
+    var fontsReady = format === 'pdf' ? loadFonts(data) : Promise.resolve([]);
     return Promise.all([loadX2t(), fontsReady]).then(function (r) {
       var x2t = r[0];
       var fs = x2t['FS'];
@@ -630,9 +633,12 @@
           '<m_sTitle>' + xmlEscape(exportName('pdf')) + '</m_sTitle>' +
           '<m_bIsNoBase64>' + (typeof data === 'string' ? 'false' : 'true') + '</m_bIsNoBase64>';
       } else if (format === 'csv') {
-        var cp = typeof req.codepage === 'number' && req.codepage > 0 ? req.codepage : 46; // UTF-8
+        // UTF-8 (46) or UTF-16 LE/BE (48/49): the encodings this x2t writes itself (patches/x2t/0001); any other
+        // choice in the editor's CSV dialog becomes UTF-8, never a file with damaged letters.
+        var cp = [46, 48, 49].indexOf(req.codepage) >= 0 ? req.codepage : 46;
         var delim = typeof req.delimiter === 'number' && req.delimiter >= 0 ? req.delimiter : 4; // comma
-        extra = '<m_nCsvTxtEncoding>' + cp + '</m_nCsvTxtEncoding>' +
+        extra = '<m_nFormatTo>' + FORMATS.csv.code + '</m_nFormatTo>' + // x2t does not tell CSV from its name
+          '<m_nCsvTxtEncoding>' + cp + '</m_nCsvTxtEncoding>' +
           '<m_nCsvDelimiter>' + delim + '</m_nCsvDelimiter>' +
           (typeof req.delimiterChar === 'string' && req.delimiterChar.length === 1
             ? '<m_nCsvDelimiterChar>' + xmlEscape(req.delimiterChar) + '</m_nCsvDelimiterChar>' : '') +
@@ -649,9 +655,10 @@
     });
   }
 
-  // The font files the editor has loaded (the document's fonts and any fallback it needed, e.g. Arabic or
-  // Devanagari), fetched again from this editor's own fonts folder. The editor's copies are lightly scrambled
-  // (first 32 bytes, as ONLYOFFICE serves them); x2t needs the plain font file.
+  // The font files the print drawing uses (the document's fonts and any fallback the editor picked, e.g. Arabic or
+  // Devanagari), fetched again from this editor's own fonts folder. The drawing names its fonts ("font name"
+  // commands); this editor's AllFonts.js maps a name to its files (regular, italic, bold, bold italic). The served
+  // copies are lightly scrambled (first 32 bytes, as ONLYOFFICE serves them); x2t needs the plain font file.
   var FONT_KEY = [0xA0, 0x66, 0xD6, 0x20, 0x14, 0x96, 0x47, 0xFA, 0x95, 0x69, 0xB8, 0x50, 0xB0, 0x41, 0x49, 0x48];
   function isFontFile(b) {
     if (!b || b.length < 12) return false;
@@ -664,20 +671,63 @@
     for (var i = 0; i < Math.min(32, b.length); i++) b[i] ^= FONT_KEY[i % 16];
     return isFontFile(b) ? b : null;
   }
-  function loadFonts() {
-    var w = frameWindow();
-    var files = [];
-    try { files = (w && w.AscFonts && w.AscFonts.g_font_files) || []; } catch (e) { files = []; }
-    var ids = [];
-    for (var i = 0; i < files.length; i++) {
-      var f = files[i];
-      try {
-        if (f && typeof f.GetID === 'function' && typeof f.GetStatus === 'function' && f.GetStatus() === 0) {
-          var id = String(f.GetID());
-          if (/^[A-Za-z0-9_.-]{1,64}$/.test(id) && ids.indexOf(id) < 0) ids.push(id);
-        }
-      } catch (e) { /* not a font file of this editor */ }
+  var FONT_NAME_CMD = 41; // ctFontName in the editor's drawing: then a 16-bit length and UTF-16LE characters
+  var fontTable = null; // font name -> file ids, from this editor's sdkjs/common/AllFonts.js
+  function fontFilesByName() {
+    if (fontTable) return Promise.resolve(fontTable);
+    return fetch(new URL('sdkjs/common/AllFonts.js', BASE).href, { credentials: 'same-origin' }).then(function (r) {
+      if (!r.ok) throw new Error('fonts list ' + r.status);
+      return r.text();
+    }).then(function (text) {
+      // Read as data (never run): window["__fonts_files"] = [ids]; window["__fonts_infos"] = [[name, file, face,
+      // italic file, face, bold file, face, bold italic file, face], ...];
+      var files = JSON.parse(/window\["__fonts_files"\]\s*=\s*(\[[\s\S]*?\]);/.exec(text)[1]);
+      var infos = JSON.parse(/window\["__fonts_infos"\]\s*=\s*(\[[\s\S]*?\]\s*\]);/.exec(text)[1]);
+      var table = {};
+      infos.forEach(function (info) {
+        var ids = [];
+        [1, 3, 5, 7].forEach(function (k) {
+          var id = files[info[k]];
+          if (typeof id === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(id) && ids.indexOf(id) < 0) ids.push(id);
+        });
+        if (typeof info[0] === 'string') table[info[0]] = ids;
+      });
+      fontTable = table;
+      return table;
+    });
+  }
+  function drawingBytes(data) {
+    if (typeof data !== 'string') return new Uint8Array(data);
+    try {
+      var bin = atob(data);
+      var b = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
+      return b;
+    } catch (e) { return new Uint8Array(0); }
+  }
+  // The font names in the drawing. A byte that only looks like the command gives a name not in the table: ignored.
+  function drawingFontNames(b, table) {
+    var names = [];
+    for (var i = 0; i + 3 < b.length; i++) {
+      if (b[i] !== FONT_NAME_CMD) continue;
+      var n = b[i + 1] | (b[i + 2] << 8);
+      if (n < 1 || n > 128 || i + 3 + 2 * n > b.length) continue;
+      var s = '';
+      for (var k = 0; k < n; k++) s += String.fromCharCode(b[i + 3 + 2 * k] | (b[i + 4 + 2 * k] << 8));
+      if (Object.prototype.hasOwnProperty.call(table, s) && names.indexOf(s) < 0) names.push(s);
     }
+    return names;
+  }
+  function loadFonts(data) {
+    return fontFilesByName().then(function (table) {
+      var ids = [];
+      drawingFontNames(drawingBytes(data), table).forEach(function (name) {
+        table[name].forEach(function (id) { if (ids.indexOf(id) < 0) ids.push(id); });
+      });
+      return ids;
+    }, function () { return []; }).then(fetchFonts);
+  }
+  function fetchFonts(ids) {
     return Promise.all(ids.map(function (id) {
       if (fontBytes[id]) return Promise.resolve({ name: id + '.ttf', bytes: fontBytes[id] });
       return fetch(new URL('fonts/' + id, BASE).href, { credentials: 'same-origin' }).then(function (r) {
