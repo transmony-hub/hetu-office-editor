@@ -1,0 +1,102 @@
+diff --git a/common/editorscommon.js b/common/editorscommon.js
+index 681bb7d..4510d92 100644
+--- a/common/editorscommon.js
++++ b/common/editorscommon.js
+@@ -2501,10 +2501,83 @@
+ 		callback(nError, [file], obj);
+ 	}
+ 
++	// Hetu Office (changed by TRANSMONY Ltd., 19 Dec 2026): there is no document server, and the document, its pictures
++	// included, must never leave the browser. When the page that holds this editor (same origin) is the Hetu bridge,
++	// pictures from a file (Insert > Image > From file, drag and drop, a picture fill of a shape) are kept there, in this
++	// browser (window.parent.HetuOfficeUploadImages), as pasted pictures already are, instead of being sent to the
++	// server's upload address. Inside the Hetu bridge nothing is ever sent from here. Outside it nothing changes.
++	function hetuLocalParent()
++	{
++		try
++		{
++			var hetuParent = window.parent;
++			if (hetuParent && hetuParent !== window && (typeof hetuParent['HetuOfficeSocketIO'] === 'function' ||
++				typeof hetuParent['HetuOfficeUploadImages'] === 'function'))
++				return hetuParent;
++		}
++		catch (e)
++		{
++		}
++		return null;
++	}
++
++	// The bridge answers done(list, reason): list = one { path: 'media/<name>', url: <blob: address> } per file, in the
++	// same order, or null when it kept none of them (reason 'size', 'ext' or another). The editor gets the answer the
++	// upload server gives: the addresses are added to the document's media and the callback gets them, one per file.
++	function hetuUploadImageFiles(hetuParent, files, callback)
++	{
++		var hetuEnded = false;
++		var hetuDone = function (list, reason)
++		{
++			if (hetuEnded)
++				return;
++			hetuEnded = true;
++			var urls = {};
++			var aResultUrls = [];
++			for (var i = 0; list && list.length === files.length && i < list.length; ++i)
++			{
++				var item = list[i];
++				if (!item || typeof item['path'] !== 'string' || typeof item['url'] !== 'string')
++					break;
++				urls[item['path']] = item['url'];
++				aResultUrls.push(item['url']);
++			}
++			if (0 === aResultUrls.length || aResultUrls.length !== files.length)
++			{
++				if ('size' === reason)
++					callback(Asc.c_oAscError.ID.UplImageSize);
++				else if ('ext' === reason)
++					callback(Asc.c_oAscError.ID.UplImageExt);
++				else
++					callback(Asc.c_oAscError.ID.UplImageUrl);
++				return;
++			}
++			g_oDocumentUrls.addUrls(urls);
++			callback(Asc.c_oAscError.ID.No, aResultUrls);
++		};
++		try
++		{
++			if (typeof hetuParent['HetuOfficeUploadImages'] !== 'function' ||
++				true !== hetuParent['HetuOfficeUploadImages'](files, hetuDone))
++				hetuDone(null);
++		}
++		catch (e)
++		{
++			hetuDone(null);
++		}
++	}
++
+ 	function UploadImageFiles(files, documentId, documentUserId, jwt, shardKey, wopiSrc, userSessionId, callback)
+ 	{
+ 		if (files.length > 0)
+ 		{
++			// Hetu Office (TRANSMONY Ltd., 19 Dec 2026): kept in this browser, never uploaded (hetuUploadImageFiles).
++			var hetuParent = hetuLocalParent();
++			if (hetuParent)
++			{
++				hetuUploadImageFiles(hetuParent, files, callback);
++				return;
++			}
+ 			let url = sUploadServiceLocalUrl + '/' + documentId;
+ 			let queryParams = [];
+ 			if (shardKey) {
+@@ -2581,6 +2654,13 @@
+     {
+         if (files.length > 0)
+         {
++			// Hetu Office (TRANSMONY Ltd., 19 Dec 2026): nothing is uploaded from the Hetu bridge. This path is used only by
++			// the desktop app's encrypted pictures; it gets the answer of a failed upload, without any request.
++			if (hetuLocalParent())
++			{
++				callback([]);
++				return;
++			}
+             let url = sUploadServiceLocalUrl + '/' + documentId;
+ 			let queryParams = [];
+ 			if (shardKey) {

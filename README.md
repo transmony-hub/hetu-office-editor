@@ -31,13 +31,19 @@ leaves the browser.
     editor's own ([docs/SHORTCUTS.md](docs/SHORTCUTS.md));
   * stands in for the ONLYOFFICE document server for one person (licence, open, locks, save acknowledgements), in the
     page, keeping nothing.
-* `patches/sdkjs/`: **our only changes to ONLYOFFICE's code**, two small hooks that do nothing unless the page holding
+* `patches/sdkjs/`: **our only changes to ONLYOFFICE's code**, three small hooks that do nothing unless the page holding
   the editor offers the bridge:
   * `0001-hetu-local-socket.patch`: in `common/editorscommon.js`, `getSocketIO()` returns the bridge's stand-in
     (`window.parent.HetuOfficeSocketIO`);
   * `0002-hetu-local-download-print.patch` (19 Dec 2026): in `common/apiBase.js`, `_downloadAsUsingServer()` hands
     "Download as" and "Print" (with the print panel's page range) to the bridge (`window.parent.HetuOfficeDownloadAs`)
     instead of a document server.
+  * `0003-hetu-local-images.patch` (19 Dec 2026): in `common/editorscommon.js`, `UploadImageFiles()` (Insert > Image >
+    From file, drag and drop of a picture, a picture fill of a shape) hands the pictures to the bridge
+    (`window.parent.HetuOfficeUploadImages`), which keeps them in the page as it keeps pasted pictures, instead of
+    uploading them to a document server; `UploadImageUrls()` (used only by the desktop app) answers as a failed
+    upload. Inside Hetu no picture is ever sent anywhere; the build fails if a built editor file has the upload
+    address without this guard.
 * `patches/web-apps/` (19 Dec 2026): `0001-hetu-download-formats.patch`: in each editor's
   `main/app/view/FileMenuPanels.js` (Word, Excel, PowerPoint, PDF), File > Download as / Save copy as offer only what the
   bridge makes (the file's own type, PDF, CSV for spreadsheets, the original of a PDF) when the editor runs inside Hetu.
@@ -45,7 +51,8 @@ leaves the browser.
   `core/UnicodeConverter/UnicodeConverter.cpp`, when ICU cannot convert (it cannot in the WebAssembly build), UTF-8
   and UTF-16 text is written correctly instead of every character being cut to one byte (a CSV lost Arabic, Hindi and
   every other non-Latin letter). `tools/x2t-smoke.cjs` checks the built x2t with `tests/fixtures/unicode.xlsx`.
-* `tests/bridge.test.mjs`: the bridge's message tests (origin checks, save, export, print, keys), run with
+* `tests/bridge.test.mjs`: the bridge's message tests (origin checks, save, export, print, keys, pictures from a file
+  with the code of `patches/sdkjs/0003` and no network request), run with
   `node --test tests/` (no packages needed).
 * `tools/assemble.mjs`: puts the built parts together. The editor's address sends a strict Content-Security-Policy
   (no inline scripts), so the inline `<script>` blocks of the built pages are moved into files beside them, unchanged.

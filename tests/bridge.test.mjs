@@ -1,7 +1,8 @@
 // Hetu Office bridge: message tests (Copyright (C) 2026 TRANSMONY Ltd., AGPL v3).
 // Runs bridge/hetu/bridge.js in a small fake browser page (node:vm) with a fake editor and a fake x2t, and checks the
 // messages to and from the Hetu app: the origin checks, and (19 Dec 2026) requestSave, export / exported /
-// exportFailed for download, PDF, CSV and print.
+// exportFailed for download, PDF, CSV and print, pictures from a file kept in the page (with the code of
+// patches/sdkjs/0003, and no network request), and a second save while one runs (no answer of its own).
 //   node --test tests/
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -51,12 +52,22 @@ function fakeFS() {
   };
 }
 
+// An XMLHttpRequest that sends nothing and records { method, url } of every request opened.
+function recordingXhr(requests) {
+  return function XMLHttpRequest() {
+    this.open = (method, url) => { requests.push({ method: String(method).toUpperCase(), url: String(url) }); };
+    this.setRequestHeader = () => {};
+    this.send = () => {};
+  };
+}
+
 function setup({ fileName = 'report.docx', x2tFails = false, noFontList = false, abortOn = null, picture = false, exportWait = 0 } = {}) {
   const sent = []; // messages to the app: { msg, origin, transfer }
   const listeners = { message: [] };
   const conversions = []; // x2t params.xml of each conversion
   const editorCalls = []; // calls the bridge made on the fake editor
   const fetched = []; // addresses the bridge fetched
+  const requests = []; // every network request of the bridge page: { method, url } (fetch and XMLHttpRequest)
   const x2tLoads = []; // the file system of each x2t started (a fresh one after an x2t stopped)
   let aborted = false;
   const fs = fakeFS();
@@ -148,13 +159,16 @@ function setup({ fileName = 'report.docx', x2tFails = false, noFontList = false,
         }
       }
     },
-    fetch: async (url) => {
+    fetch: async (url, init) => {
       const u = String(url);
       fetched.push(u);
+      requests.push({ method: String((init && init.method) || 'GET').toUpperCase(), url: u });
+      if (u.startsWith('data:')) return globalThis.fetch(u); // a pasted picture (read in the page, no network)
       if (u === EDITOR + '/v/b1/sdkjs/common/AllFonts.js' && !noFontList) return { ok: true, text: async () => ALL_FONTS_JS };
       if (u === EDITOR + '/v/b1/fonts/001' || u === EDITOR + '/v/b1/fonts/003') return { ok: true, arrayBuffer: async () => SERVED_FONT.slice().buffer };
       return { ok: false, status: 404 };
     },
+    XMLHttpRequest: recordingXhr(requests),
     URL,
     Blob,
     crypto: globalThis.crypto,
@@ -203,7 +217,7 @@ function setup({ fileName = 'report.docx', x2tFails = false, noFontList = false,
   }
   const types = () => sent.map((s) => s.msg.type);
   const last = (type) => [...sent].reverse().find((s) => s.msg.type === type);
-  return { win, api, sent, fs, conversions, editorCalls, fetched, x2tLoads, fromApp, key, open, types, last, get config() { return editorConfig; } };
+  return { win, api, sent, fs, conversions, editorCalls, fetched, requests, x2tLoads, fromApp, key, open, types, last, get config() { return editorConfig; } };
 }
 
 test('starts with "ready" to the allowed app addresses only, never "*"', () => {
@@ -630,4 +644,185 @@ test('a request that failed to start ("convert") records nothing: the next copie
   t.fromApp({ hetuOffice: 1, type: 'export', id: 'x2', format: 'docx' });
   await tick(10);
   assert.equal(t.last('exported').msg.id, 'x2');
+});
+
+// ---- Pictures from a file (19 Dec 2026, patches/sdkjs/0003) ------------------------------------------------------
+// The code patches/sdkjs/0003 adds to sdkjs common/editorscommon.js, taken from the patch itself (each run of added
+// lines): the two helpers, the guard at the top of UploadImageFiles and the guard at the top of UploadImageUrls.
+const PATCH_0003 = fs.readFileSync(path.join(here, '..', 'patches', 'sdkjs', '0003-hetu-local-images.patch'), 'utf8');
+function addedRuns(patch) {
+  const runs = [];
+  let run = null;
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      if (!run) runs.push(run = []);
+      run.push(line.slice(1));
+    } else {
+      run = null;
+    }
+  }
+  return runs.map((r) => r.join('\n'));
+}
+const [HELPERS_0003, FILES_GUARD_0003, URLS_GUARD_0003, ...MORE_0003] = addedRuns(PATCH_0003);
+const ERR = { No: 0, UplImageSize: -9, UplImageExt: -10, UplImageFileCount: -11, UplImageUrl: -13 }; // sdkjs errorCodes.js
+
+// The editor frame with the patched UploadImageFiles / UploadImageUrls. After each guard, a stand-in for the rest of
+// the upstream function: it POSTs the picture to the document server's upload address, as upstream does.
+function patchedEditor(parent) {
+  const requests = [];
+  const documentUrls = {};
+  const frame = {
+    parent,
+    Asc: { c_oAscError: { ID: ERR } },
+    g_oDocumentUrls: { addUrls(urls) { Object.assign(documentUrls, urls); } },
+    XMLHttpRequest: recordingXhr(requests),
+    fetch: async (url, init) => { requests.push({ method: String((init && init.method) || 'GET').toUpperCase(), url: String(url) }); },
+    Object,
+    Array,
+    String
+  };
+  frame.window = frame;
+  vm.createContext(frame);
+  vm.runInContext(HELPERS_0003 + `
+function UploadImageFiles(files, documentId, documentUserId, jwt, shardKey, wopiSrc, userSessionId, callback) {
+  if (files.length > 0) {
+${FILES_GUARD_0003}
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '../../../../upload/' + documentId, true);
+    xhr.send(files[0]);
+  } else {
+    callback(Asc.c_oAscError.ID.UplImageFileCount);
+  }
+}
+function UploadImageUrls(files, documentId, documentUserId, jwt, shardKey, wopiSrc, userSessionId, callback) {
+  if (files.length > 0) {
+${URLS_GUARD_0003}
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '../../../../upload/' + documentId, true);
+    xhr.send(files[0]);
+  } else {
+    callback(Asc.c_oAscError.ID.UplImageFileCount);
+  }
+}
+window.UploadImageFiles = UploadImageFiles;
+window.UploadImageUrls = UploadImageUrls;
+`, frame, { filename: 'editorscommon.js (patches/sdkjs/0003)' });
+  const upload = (files) => new Promise((resolve) => {
+    frame.UploadImageFiles(files, 'doc-1', 'u', 'jwt', '', '', '', (error, urls) => resolve({ error, urls }));
+  });
+  return { frame, requests, documentUrls, upload };
+}
+
+const JPEG = Uint8Array.from([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]);
+const PNG = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+test('patches/sdkjs/0003 has the helpers and one guard in each upload function, nothing more', () => {
+  assert.equal(MORE_0003.length, 0);
+  assert.match(HELPERS_0003, /function hetuLocalParent\(\)/);
+  assert.match(HELPERS_0003, /function hetuUploadImageFiles\(hetuParent, files, callback\)/);
+  assert.match(FILES_GUARD_0003, /hetuUploadImageFiles\(hetuParent, files, callback\);\s*return;/);
+  assert.match(URLS_GUARD_0003, /callback\(\[\]\);\s*return;/);
+  assert.doesNotMatch(HELPERS_0003 + FILES_GUARD_0003 + URLS_GUARD_0003, /XMLHttpRequest|fetch\(|sUploadServiceLocalUrl/);
+});
+
+test('Insert > Image > From file: the picture is kept in the bridge and the editor gets its blob: address', async () => {
+  const t = setup();
+  await t.open();
+  const ed = patchedEditor(t.win);
+  const { error, urls } = await ed.upload([new File([JPEG], 'Holiday photo.JPG', { type: 'image/jpeg' })]);
+  assert.equal(error, ERR.No);
+  assert.equal(urls.length, 1);
+  assert.match(urls[0], /^blob:/);
+  assert.deepEqual(ed.documentUrls, { 'media/hetu1.jpg': urls[0] }, 'added to the document\'s media, as the upload server\'s answer is');
+  // The picture goes into the saved file: x2t gets it beside the editor's file.
+  t.fromApp({ hetuOffice: 1, type: 'save' });
+  await tick(400);
+  assert.ok(t.last('saved'), 'saved');
+  assert.deepEqual([...t.fs.files.get('/working/media/hetu1.jpg')], [...JPEG]);
+});
+
+test('pictures from a file: several at once (drag and drop), one address each, in order; pasted ones share the numbering', async () => {
+  const t = setup({ fileName: 'deck.pptx' });
+  await t.open();
+  const ed = patchedEditor(t.win);
+  const files = [new File([PNG], 'a.png', { type: 'image/png' }), new File([JPEG], 'b.jpeg', { type: 'image/jpeg' }),
+    new File([PNG], 'scan', { type: 'image/png' })]; // no extension: taken from the type
+  const { error, urls } = await ed.upload(files);
+  assert.equal(error, ERR.No);
+  assert.equal(urls.length, 3);
+  assert.deepEqual(Object.keys(ed.documentUrls), ['media/hetu1.png', 'media/hetu2.jpg', 'media/hetu3.png']);
+  assert.deepEqual(Object.values(ed.documentUrls), [...urls]);
+  assert.equal(new Set(urls).size, 3);
+  // A pasted picture afterwards gets the next number (the stand-in server's imgurls).
+  const socket = t.win.HetuOfficeSocketIO();
+  const got = [];
+  socket.on('message', (m) => got.push(m));
+  await tick(5);
+  socket.emit('message', { type: 'openDocument', message: { c: 'imgurls', data: ['data:image/png;base64,iVBORw0KGgo='] } });
+  await tick(100);
+  const answer = got.find((m) => m.type === 'documentOpen' && m.data && m.data.type === 'imgurls');
+  assert.equal(answer.data.data.urls[0].path, 'media/hetu4.png');
+});
+
+test('pictures from a file: no network request at all (only GET of the editor\'s own files is ever allowed)', async () => {
+  const t = setup();
+  await t.open();
+  const ed = patchedEditor(t.win);
+  const before = t.requests.length;
+  await ed.upload([new File([JPEG], 'p.jpg', { type: 'image/jpeg' })]);
+  await ed.upload([new File([PNG], 'x.exe', { type: 'application/octet-stream' })]);
+  const urlsAnswer = await new Promise((resolve) => ed.frame.UploadImageUrls(['data'], 'doc-1', 'u', 'jwt', '', '', '', resolve));
+  assert.deepEqual([...urlsAnswer], [], 'UploadImageUrls (desktop app only) answers as a failed upload, without a request');
+  assert.deepEqual(ed.requests, [], 'the editor made no request');
+  assert.deepEqual(t.requests.slice(before), [], 'the bridge made no request');
+  for (const r of [...t.requests, ...ed.requests]) assert.equal(r.method, 'GET', r.url);
+  // The check itself works: outside Hetu (no bridge) the same code POSTs to the upload address, as upstream does.
+  const outside = patchedEditor({});
+  outside.frame.UploadImageFiles([new File([JPEG], 'p.jpg')], 'doc-1', 'u', 'jwt', '', '', '', () => {});
+  assert.deepEqual(outside.requests, [{ method: 'POST', url: '../../../../upload/doc-1' }]);
+});
+
+test('pictures from a file: a file that is not a picture, too big, unreadable, or no file open: the editor\'s error, nothing kept', async () => {
+  const t = setup();
+  await t.open();
+  const ed = patchedEditor(t.win);
+  assert.equal((await ed.upload([new File([PNG], 'virus.exe', { type: 'application/x-msdownload' })])).error, ERR.UplImageExt);
+  const big = { name: 'huge.png', type: 'image/png', size: 25000001, arrayBuffer: async () => new ArrayBuffer(8) };
+  assert.equal((await ed.upload([big])).error, ERR.UplImageSize);
+  // TIFF: the editor's file dialog takes it, but a browser cannot draw it (the document server would convert it).
+  assert.equal((await ed.upload([new File([PNG], 'scan.tif', { type: 'image/tiff' })])).error, ERR.UplImageExt);
+  assert.equal((await ed.upload([new File([PNG], 'scan.TIFF', { type: '' })])).error, ERR.UplImageExt);
+  assert.equal((await ed.upload([new File([PNG], 'scan', { type: 'image/tiff' })])).error, ERR.UplImageExt);
+  assert.equal((await ed.upload([new File([PNG], 'ok.png', { type: 'image/png' }), new File([PNG], 'b.tiff')])).error, ERR.UplImageExt);
+  const broken = { name: 'b.png', type: 'image/png', size: 8, arrayBuffer: async () => { throw new Error('gone'); } };
+  // One good and one unreadable picture: neither is kept.
+  assert.equal((await ed.upload([new File([PNG], 'ok.png', { type: 'image/png' }), broken])).error, ERR.UplImageUrl);
+  assert.deepEqual(ed.documentUrls, {});
+  t.fromApp({ hetuOffice: 1, type: 'save' });
+  await tick(400);
+  assert.deepEqual([...t.fs.files.keys()].filter((f) => f.startsWith('/working/media/')), [], 'nothing went to x2t');
+  // A bridge without the picture stand-in (an older page) or a closed file: an error, never an upload.
+  const old = patchedEditor({ HetuOfficeSocketIO() {} });
+  assert.equal((await old.upload([new File([PNG], 'a.png')])).error, ERR.UplImageUrl);
+  assert.deepEqual(old.requests, []);
+  t.fromApp({ hetuOffice: 1, type: 'close' });
+  assert.equal((await ed.upload([new File([PNG], 'a.png')])).error, ERR.UplImageUrl);
+  assert.deepEqual(ed.requests, []);
+});
+
+// ---- Save while a save runs (19 Dec 2026, audit M3 left to the app) ------------------------------------------
+test('a second save while the first is running gets no answer of its own: exactly one "saved" follows', async () => {
+  const t = setup();
+  await t.open();
+  t.sent.length = 0;
+  t.fromApp({ hetuOffice: 1, type: 'save' });
+  t.fromApp({ hetuOffice: 1, type: 'save' });
+  await tick(5);
+  assert.deepEqual(t.sent, [], 'no immediate answer (an "error" would fail the app\'s waiting save)');
+  await tick(400);
+  assert.deepEqual(t.types(), ['saved']);
+  // Once the first is done, a new save works again.
+  t.fromApp({ hetuOffice: 1, type: 'save' });
+  await tick(400);
+  assert.deepEqual(t.types(), ['saved', 'saved']);
 });
