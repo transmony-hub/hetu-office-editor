@@ -89,7 +89,10 @@ test('the file says something else by now, or holds a picture there: nothing is 
   assert.equal((await p.ask('askApply', 'a', { ops: [{ op: 'insert', after: 0, text: 'x' }, { op: 'replace', at: 1, text: 'y', was: 'old' }] })).reason, 'changed');
   p.doc.ps[1].odd = true;
   assert.equal((await p.ask('askApply', 'b', { ops: [{ op: 'replace', at: 1, text: 'y', was: 'The price is 100.00 GBP each.' }] })).reason, 'special');
+  // Review, 30 Dec 2026: nor is the paragraph with the picture taken out.
+  assert.equal((await p.ask('askApply', 'c', { ops: [{ op: 'delete', at: 1, was: 'The price is 100.00 GBP each.' }] })).reason, 'special');
   assert.equal(p.texts().length, 2);
+  p.doc.ps[1].odd = false; assert.equal((await p.ask('askApply', 'd', { ops: [{ op: 'delete', at: 1, was: 'The price is 100.00 GBP each.' }] })).type, 'askDone');
 });
 
 test('a change that stops half way is taken back at once', async () => {

@@ -32,10 +32,13 @@
     return cell ? t.replace(/(\t|\r?\n|\r)$/, '') : t.replace(/[\r\n]+$/, '');
   }
 
-  // Only plain words in it: such a paragraph may be copied for its looks (a picture or a field is never doubled).
-  function onlyWords(p) {
+  // Only plain words in it: such a paragraph may be copied for its looks (a picture or a field is never doubled). With
+  // [links]: words and links, all of it seen by the person in the crossed-out text: such a paragraph may be taken out. One
+  // with a picture reads as an empty line, so without this "remove the empty lines" took the picture (review, 30 Dec 2026).
+  function onlyWords(p, links) {
     for (var i = 0; i < p['GetElementsCount'](); i++) {
       var el = p['GetElement'](i);
+      if (links && el && el['GetClassType']() === 'hyperlink') { if (onlyWords(el)) continue; return false; }
       if (!el || el['GetClassType']() !== 'run') return false;
       try {
         if (!(JSON.parse(el['ToJSON'](false))['content'] || []).every(function (c) { return typeof c === 'string' || (c && (c['type'] === 'break' || c['type'] === 'tab')); })) return false;
@@ -173,6 +176,7 @@
       if (at < 0 || at >= ps.length) return 'changed';
       if (typeof o.was === 'string' && textOf(ps[at]) !== o.was) return 'changed';
       if (o.op === 'replace' && !setParagraphText(Api, ps[at], o.text, true)) return 'special';
+      if (o.op === 'delete' && !onlyWords(ps[at], true)) return 'special';
     }
     var isHead = function (p) { try { var s = p['GetStyle'](); return !!s && /^(heading [1-9]|title|subtitle)$/i.test(s['GetName']()); } catch (e) { return false; } };
     var isList = function (p) { try { return !!p['GetNumbering'](); } catch (e) { return false; } };

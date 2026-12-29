@@ -61,6 +61,13 @@ const docs = await w.evaluate(() => {
   const at = read().parts.findIndex((x) => x.t.startsWith('Our logo')); const t = read().parts[at];
   o.picture = apply([{ op: 'replace', at, text: 'Our new logo: ', was: t.t }]); o.pictureThere = doc().GetAllDrawingObjects().length;
   o.nextToPicture = apply([{ op: 'insert', after: at, text: 'Below the logo' }]); o.pictureOnce = doc().GetAllDrawingObjects().length;
+  // Review, 30 Dec 2026: a paragraph that holds only a picture reads as an empty line; "remove the empty lines" never takes the picture.
+  start(); add([['Above']]); const only = add([]); only.AddDrawing(W.CreateShape('rect', 36000 * 20, 36000 * 20, W.CreateNoFill(), W.CreateStroke(0, W.CreateNoFill()))); add([]); add([['Below']]);
+  const holder = doc().GetAllParagraphs().findIndex((q) => q.GetAllDrawingObjects && q.GetAllDrawingObjects().length > 0); const blank = read().parts.findIndex((x, i) => i > holder && !x.t);
+  o.alone = [read().parts[holder].t, apply([{ op: 'delete', at: holder, was: read().parts[holder].t }, { op: 'delete', at: blank, was: '' }]), doc().GetAllDrawingObjects().length, read().parts.length];
+  o.blank = [apply([{ op: 'delete', at: blank, was: '' }]), read().parts.length];
+  start(); add([['Above']]); const gone = add([['See our site: hetuchat.com']]); gone.GetRange(14, 25).AddHyperlink('https://hetuchat.com', 'x'); const gi = read().parts.findIndex((x) => x.t.startsWith('See'));
+  o.linkLine = [apply([{ op: 'delete', at: gi, was: read().parts[gi].t }]), lines().some((x) => x.startsWith('See'))];
   // An empty file, Arabic, Hindi, a line break.
   start(); add([]); o.empty = apply([{ op: 'insert', after: 0, text: 'مرحبا\nनमस्ते' }]); o.emptyText = lines().filter(Boolean);
   // A long file: cut, and said so.
@@ -76,6 +83,8 @@ assert.deepEqual(docs.runs, ['Thank you for your ', 'enquiry!', '. We can delive
 assert.equal(docs.undone, true); ok('docs: one undo brings everything back');
 assert.deepEqual([docs.changed, docs.same], ['changed', true]); ok('docs: another text by now = nothing is changed');
 assert.deepEqual([docs.picture, docs.pictureThere, docs.nextToPicture, docs.pictureOnce], ['ok', 1, 'ok', 1]); ok('docs: a picture is never lost and never doubled');
+assert.deepEqual([docs.alone.slice(0, 3), docs.blank], [['', 'special', 1], ['ok', docs.alone[3] - 1]], JSON.stringify([docs.alone, docs.blank])); ok('docs: a picture alone in its paragraph is not an empty line that can go');
+assert.deepEqual(docs.linkLine, ['ok', false]); ok('docs: a line with a link can be taken out');
 assert.deepEqual([docs.linkKinds, docs.linkBefore, docs.linkAfter, docs.linkInside], [['run', 'hyperlink', 'run'], 'ok', 'See our new site: hetuchat.com', 'special']); ok('docs: a link stays, a change inside it is refused');
 assert.deepEqual([docs.empty, docs.emptyText], ['ok', ['مرحبا\nनमस्ते']]); ok('docs: an empty file, Arabic, Hindi, a line break');
 assert.deepEqual([docs.cell, docs.cellDelete, docs.cellAfter], [1, 'ok', '']); ok('docs: a table cell');
