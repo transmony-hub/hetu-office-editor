@@ -9,8 +9,9 @@
  *    { hetuOffice: 1, type, ... }:
  *      editor -> app: ready | opened | dirty { dirty } | saved { bytes } | error
  *                     | requestSave | exported { id, purpose, format, name, mime, bytes } | exportFailed { id, purpose,
- *                     format, reason }
+ *                     format, reason } | askText { id, bytes } | askDone { id } | askFailed { id, reason }
  *      app -> editor: open { name, bytes } | save | clean | close | export { id, format, purpose }
+ *                     | askRead { id } | askApply { id, bytes } | askUndo { id }
  *    Messages are taken only from window.parent with an allowed origin (hetu/origins.js), and sent only to that
  *    origin (never "*"). After answering save, "dirty: true" is sent again on the next change; "clean" clears the
  *    flag only when nothing changed since that save.
@@ -26,6 +27,14 @@
  *        dialog. The app decides where a download goes (device, Drive or Vault folder, chat).
  *      - exportFailed: no copy (reason: format | busy | closed | convert). Never "error", so a save waiting for its
  *        answer is not failed by a failed export.
+ *    29 Dec 2026 ("Ask Hetu", ask.js; the bar is in the app):
+ *      - opened carries ask: "1" when this build can do the following (an app with an older editor shows no bar).
+ *      - askRead: the text of the open file, for the question the person sent -> askText (bytes = JSON, UTF-8). The app
+ *        asks for it only after the person pressed the button that says so. Nothing in the file changes.
+ *      - askApply { bytes }: the changes the person accepted (JSON), as ONE undo step -> askDone. Checked again here.
+ *      - askUndo: takes that step back, only while nothing else was changed since -> askDone.
+ *      - askFailed reason: busy | closed | format | changed (the file says something else by now) | special (a picture,
+ *        link or field is in the way) | failed. In each case nothing in the file is changed.
  * 2. Converts the file in this browser with x2t (ONLYOFFICE core, compiled to WebAssembly): .docx/.xlsx/.pptx to the
  *    editor's own format on open, and back on save, export (also to PDF and CSV) and print. Nothing is uploaded
  *    anywhere. For a PDF the fonts the print drawing names are fetched again from this address (they are the editor's
@@ -172,6 +181,7 @@
         case 'clean': onClean(); break;
         case 'close': onClose(); break;
         case 'export': onExport(d); break;
+        case 'askRead': case 'askApply': case 'askUndo': onAsk(d); break;
         default: break;
       }
     } catch (err) {
@@ -400,7 +410,8 @@
           changedSinceSave = false;
           announceNext = false;
           editorModified = false;
-          post('opened');
+          askStep = null;
+          post('opened', canAsk() ? { ask: '1' } : undefined);
         },
         onDocumentStateChange: function (e) {
           if (!e) return;
@@ -489,6 +500,7 @@
     state = 'closed';
     editorModified = false;
     endExport('closed');
+    askStep = null;
     busySeqs = {};
     pdfBytes = null;
     try { if (editor) editor.destroyEditor(); } catch (e) { /* ignore */ }
@@ -499,6 +511,82 @@
     server.reset();
     if (x2tPromise) x2tPromise.then(x2tClear, function () {});
     wipeStorage();
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // "Ask Hetu" (29 Dec 2026): the text of the file for one question, and the change the person accepted. ask.js holds
+  // what runs inside the editor.
+  var askStep = null; // the last accepted change: { before, after } = the file's text, for "Undo"
+  var asking = false;
+
+  function canAsk() {
+    var api = editorApi();
+    return !!(window.HetuOfficeAsk && kind && kind.mode === 'edit' && window.HetuOfficeAsk.can(fileExt) && api &&
+      typeof api.getJsApi === 'function' && typeof api.callCommand === 'function');
+  }
+
+  function onAsk(d) {
+    var id = cleanId(d.id);
+    var no = function (reason, err) {
+      if (err && window.console) console.error('Hetu Office:', 'ask', String(err && err.message)); // never the text
+      post('askFailed', { id: id, reason: reason });
+    };
+    if (!id) return;
+    if (state !== 'open') return no('closed');
+    if (!canAsk()) return no('format');
+    if (asking || saving || exporting || pendingExport) return no('busy');
+    var api = editorApi();
+    try { if (typeof api.isLongAction === 'function' && api.isLongAction()) return no('busy'); } catch (e) { /* ignore */ }
+    var A = window.HetuOfficeAsk;
+    var textNow = function () { return A.words(fileExt, api.getJsApi()); };
+    var undo = function () { if (kind.documentType === 'cell') api.asc_Undo(); else api.Undo(); };
+    var redo = function () { if (kind.documentType === 'cell') api.asc_Redo(); else api.Redo(); };
+    try {
+      // A spreadsheet cell being typed in is finished first (as Enter would).
+      try { if (typeof api.asc_closeCellEditor === 'function') api.asc_closeCellEditor(); } catch (e) { /* ignore */ }
+      if (d.type === 'askRead') {
+        var out = new TextEncoder().encode(A.read(fileExt, api.getJsApi())).buffer;
+        return post('askText', { id: id, bytes: out }, [out]);
+      }
+      if (d.type === 'askUndo') {
+        // Only our own change, and only when nothing else happened since; else the person uses Ctrl+Z.
+        if (!askStep || textNow() !== askStep.after) return no('changed');
+        undo();
+        if (textNow() !== askStep.before) { redo(); return no('changed'); }
+        askStep = null;
+        return post('askDone', { id: id });
+      }
+      var b = d.bytes instanceof ArrayBuffer ? new Uint8Array(d.bytes) : null;
+      if (!b || !b.length || b.length > 400000) return no('failed');
+      var body = JSON.parse(new TextDecoder().decode(b));
+      var ops = A.cleanOps(fileExt, body && body.ops);
+      if (!ops) return no('failed');
+      var before = textNow();
+      asking = true;
+      var ended = false;
+      var timer = setTimeout(function () { finish('failed'); }, 20000);
+      var finish = function (r) {
+        if (ended) return;
+        ended = true;
+        clearTimeout(timer);
+        asking = false;
+        if (state !== 'open') return no('closed');
+        try {
+          if (r === 'ok') {
+            askStep = { before: before, after: textNow() };
+            return post('askDone', { id: id });
+          }
+          if (r === 'changed' || r === 'special') return no(r);
+          // Stopped half way, or the editor did not keep it: what was done is taken back.
+          if (textNow() !== before) undo();
+          return no('failed');
+        } catch (e) { return no('failed', e); }
+      };
+      return api.callCommand(A.applyScript(fileExt, ops, body.sheet), true, finish);
+    } catch (err) {
+      asking = false;
+      return no('failed', err);
+    }
   }
 
   // ---------------------------------------------------------------------------------------------------------------
