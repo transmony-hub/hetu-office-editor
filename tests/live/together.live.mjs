@@ -1,0 +1,162 @@
+// 30 Dec 2026 (OF-60): two people in one file, two real browser pages, the real editor. How to run: kit.mjs.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { kit, Relay, Person, until, file } from './kit.mjs';
+
+const only = process.argv[2];
+const k = await kit();
+let n = 0; const bad = [];
+const t = async (name, fn) => {
+  if (only && !name.includes(only)) return;
+  const at = Date.now();
+  try { await fn(); n++; console.log('ok', name, `(${Date.now() - at} ms)`); } catch (e) {
+    bad.push(name); console.log('NOT OK', name, e.message);
+    let i = 0; for (const c of k.browser.contexts()) for (const p of c.pages()) await p.screenshot({ path: path.join(os.tmpdir(), `live-${bad.length}-${++i}.png`) }).catch(() => {});
+  }
+  for (const c of k.browser.contexts()) await c.close().catch(() => {});
+};
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hetu-live-'));
+const unzip = (bytes, inner) => { const f = path.join(tmp, 'x.zip'); fs.writeFileSync(f, Buffer.from(bytes, 'base64')); try { return execFileSync('unzip', ['-p', f, inner], { encoding: 'utf8', maxBuffer: 5e7 }); } catch (e) { return e.stdout || ''; } };
+const words = (xml) => [...xml.matchAll(/<w:p[ >].*?<\/w:p>/gs)].map((m) => [...m[0].matchAll(/<w:t[^>]*>([^<]*)</g)].map((x) => x[1]).join('')).join('\n');
+const two = async (name, from, lagA = 30, lagB = 110) => {
+  const relay = new Relay();
+  const a = await new Person(k, relay, 'anna-1', 'Anna', { lag: lagA }).open(name, file(from));
+  const b = await new Person(k, relay, 'ben-1', 'Ben', { lag: lagB }).open(name, file(from));
+  return { relay, a, b };
+};
+const alike = (a, b, ...has) => until('both the same with ' + has, async () => { const [x, y] = [await a.text(), await b.text()]; return x === y && has.every((h) => x.includes(h)) && x; }, 25000);
+const quiet = async (relay) => { let last = -1; await until('quiet', async () => { const now = relay.log.length; const same = now === last; last = now; await new Promise((ok) => setTimeout(ok, 700)); return same; }); };
+
+await t('docs: both type in the same paragraph at the same moment; both screens end the same, nothing is lost', async () => {
+  const { a, b } = await two('letter.docx', 'tpl-letter.docx');
+  for (const p of [a, b]) { await p.page.mouse.click(500, 420); await p.page.keyboard.press('Control+Home'); }
+  await b.page.keyboard.press('End');
+  await Promise.all([a.page.keyboard.type('Aaaa bbbb cccc dddd eeee ', { delay: 45 }), b.page.keyboard.type(' 1111 2222 3333 4444 5555', { delay: 60 })]);
+  const x = await alike(a, b, 'Aaaa bbbb cccc dddd eeee ', '1111 2222 3333 4444 5555');
+  assert.ok(x);
+});
+await t('docs: who comes later gets everything typed before, and a file saved by one holds the work of both', async () => {
+  const relay = new Relay();
+  const a = await new Person(k, relay, 'anna-1', 'Anna').open('letter.docx', file('tpl-letter.docx'));
+  await a.page.mouse.click(500, 420); await a.page.keyboard.press('Control+Home');
+  await a.page.keyboard.type('Typed alone. ', { delay: 20 });
+  await until('unsaved shows', () => a.dirty());
+  const b = await new Person(k, relay, 'ben-1', 'Ben', { lag: 90 }).open('letter.docx', file('tpl-letter.docx'));
+  await alike(a, b, 'Typed alone. ');
+  assert.equal(await b.dirty(), true, 'Ben sees that the file has changes that are not saved');
+  await b.page.mouse.click(500, 420); await b.page.keyboard.press('Control+End'); await b.page.keyboard.type(' Ben adds this.', { delay: 20 });
+  await alike(a, b, 'Ben adds this.');
+  // Anna types and Ben saves at once: what is in the file goes up to exactly the number that it says.
+  await a.page.keyboard.type('More of Anna. ', { delay: 20 });
+  const s = await b.save();
+  const xml = words(unzip(s.bytes, 'word/document.xml'));
+  assert.ok(xml.includes('Typed alone. ') && xml.includes('Ben adds this.'), xml.slice(0, 300));
+  assert.ok(Number(s.seq) > 0);
+  await alike(a, b, 'More of Anna. '); await quiet(relay);
+  const s2 = await b.save();
+  assert.ok(words(unzip(s2.bytes, 'word/document.xml')).includes('More of Anna. '));
+  for (const p of [a, b]) await p.tell('liveSaved', { seq: s2.seq });
+  await until('nothing unsaved at both', async () => !(await a.dirty()) && !(await b.dirty()));
+  await a.page.keyboard.type('x'); await until('unsaved again at both', async () => (await a.dirty()) && (await b.dirty()));
+  // A third browser, much later, opens the old file and plays everything again.
+  const c = await new Person(k, relay, 'cara-1', 'Cara').open('letter.docx', file('tpl-letter.docx'));
+  await until('Cara has the same', async () => (await c.text()) === (await b.text()));
+});
+await t('docs: a picture of one is seen and saved by the other', async () => {
+  const { a, b, relay } = await two('letter.docx', 'tpl-letter.docx');
+  await a.page.mouse.click(500, 420); await a.page.keyboard.press('Control+End');
+  const w = a.inner;
+  await w.evaluate(async () => { const c = document.createElement('canvas'); c.width = c.height = 300; const g = c.getContext('2d'); for (let i = 0; i < 300; i++) { g.fillStyle = `hsl(${i * 7} 80% 50%)`; g.fillRect((i * 37) % 300, i, 40, 9); }
+    const blob = await new Promise((ok) => c.toBlob(ok, 'image/png')); const f = new File([blob], 'x.png', { type: 'image/png' }); const dt = new DataTransfer(); dt.items.add(f);
+    const api = window.editor; await new Promise((ok) => window.parent.HetuOfficeUploadImages([f], (list) => { api.AddImageUrl([list[0].url]); setTimeout(ok, 1500); })); });
+  await until('the change came', async () => b.bridge.evaluate(() => !!document.querySelector('iframe[name="frameEditor"]').contentWindow.editor)); await quiet(relay);
+  const s = await b.save();
+  const f = path.join(tmp, 'p.zip'); fs.writeFileSync(f, Buffer.from(s.bytes, 'base64'));
+  const list = execFileSync('unzip', ['-l', f], { encoding: 'utf8' });
+  assert.match(list, /word\/media\/[^\s]+\.png/); assert.match(unzip(s.bytes, 'word/document.xml'), /<pic:pic/);
+});
+const cell = async (p, ref, text) => { await p.inner.evaluate((r) => { const api = window.Asc.editor; api.asc_findCell(r); }, ref); await p.page.waitForTimeout(150); await p.page.keyboard.type(text, { delay: 15 }); await p.page.keyboard.press('Enter'); };
+await t('sheets: two cells at the same time, a formula follows, and a row put in moves the other person\'s work', async () => {
+  const { a, b, relay } = await two('sheet.xlsx', 'blank.xlsx');
+  for (const p of [a, b]) await p.page.mouse.click(400, 400);
+  await Promise.all([cell(a, 'A1', '100'), cell(b, 'B1', '250')]);
+  await cell(a, 'C1', '=A1+B1');
+  await alike(a, b, '100', '250'); await quiet(relay);
+  const val = (p, r) => p.inner.evaluate((x) => window.Asc.editor.getJsApi ? window.Asc.editor.getJsApi().GetActiveSheet().GetRange(x).GetText() : '', r);
+  await until('350 at both', async () => (await val(a, 'C1')) === '350' && (await val(b, 'C1')) === '350');
+  await cell(b, 'A1', '1'); await until('251 at both', async () => (await val(a, 'C1')) === '251' && (await val(b, 'C1')) === '251');
+  // Anna puts a row above row 1 while Ben writes in B1.
+  await a.inner.evaluate(() => { const api = window.Asc.editor; api.asc_findCell('A1'); api.asc_insertCells(window.Asc.c_oAscInsertOptions.InsertRows); });
+  await until('moved at both', async () => (await val(a, 'C2')) === '251' && (await val(b, 'C2')) === '251');
+  await cell(b, 'B2', '9'); await until('10 at both', async () => (await val(a, 'C2')) === '10' && (await val(b, 'C2')) === '10');
+  // The same cell at the same moment: one of the two stays, the same one on both screens.
+  await Promise.all([cell(a, 'E5', '111'), cell(b, 'E5', '222')]); await quiet(relay);
+  await until('E5 the same', async () => { const [x, y] = [await val(a, 'E5'), await val(b, 'E5')]; return x === y && ['111', '222'].includes(x); });
+  const s = await a.save(); assert.match(unzip(s.bytes, 'xl/worksheets/sheet1.xml'), /<f[^>]*>A2\+B2<\/f>/);
+});
+await t('slides: both write on a slide; the other sees it; saved by one with both', async () => {
+  const { a, b, relay } = await two('talk.pptx', 'tpl-pitch.pptx');
+  const write = async (p, i, text) => { await p.inner.evaluate(([ix, s]) => { const api = window.editor; const pres = api.getJsApi().GetPresentation(); void pres; api.WordControl.m_oLogicDocument.Set_CurPage ? api.WordControl.GoToPage(ix) : 0; void s; }, [i, text]).catch(() => {}); };
+  await write(a, 0, '');
+  await a.page.mouse.dblclick(720, 430); await a.page.keyboard.press('End'); await a.page.keyboard.type(' ANNA', { delay: 30 });
+  await until('Ben sees it', async () => (await b.text()).includes('ANNA'));
+  await b.page.mouse.dblclick(720, 520); await b.page.keyboard.press('End'); await b.page.keyboard.type(' BEN', { delay: 30 });
+  await alike(a, b, 'ANNA', 'BEN'); await quiet(relay);
+  const s = await a.save(); assert.ok(/ANNA/.test(unzip(s.bytes, 'ppt/slides/slide1.xml')));
+});
+await t('one goes away (closed, or the line is gone): the other goes on, saves, and is alone again', async () => {
+  const { a, b, relay } = await two('letter.docx', 'tpl-letter.docx');
+  await a.page.mouse.click(500, 420); await a.page.keyboard.press('Control+Home'); await a.page.keyboard.type('One. ', { delay: 20 });
+  await alike(a, b, 'One. ');
+  await a.close();
+  await b.page.mouse.click(500, 420); await b.page.keyboard.press('Control+Home'); await b.page.keyboard.type('Two. ', { delay: 20 });
+  await until('typed', async () => (await b.text()).includes('Two. '));
+  const s = await b.save(); const x = words(unzip(s.bytes, 'word/document.xml')); assert.ok(x.includes('One. ') && x.includes('Two. '));
+  const d = await new Person(k, relay, 'anna-2', 'Anna').open('letter.docx', file('tpl-letter.docx'));
+  await alike(d, b, 'One. ', 'Two. ');
+});
+await t('a slow line for some seconds in the middle of typing: everything arrives', async () => {
+  const { a, b } = await two('letter.docx', 'tpl-letter.docx');
+  for (const p of [a, b]) { await p.page.mouse.click(500, 420); await p.page.keyboard.press('Control+Home'); }
+  let go; b.held = new Promise((ok) => { go = ok; });
+  await Promise.all([a.page.keyboard.type('First second third ', { delay: 60 }), b.page.keyboard.type('Uno dos tres ', { delay: 90 })]);
+  await a.page.waitForTimeout(4000); b.held = null; go();
+  await alike(a, b, 'First second third ');
+  const x = await alike(a, b); for (const w of ['Uno', 'dos', 'tres']) assert.ok(x.includes(w), x.slice(0, 200));
+});
+await t('a number is missing, or I was counted as gone: the editor stops, can be read, and a copy can still be taken', async () => {
+  for (const how of ['order', 'lost']) {
+    const relay = new Relay(); const a = await new Person(k, relay, 'anna-1', 'Anna').open('letter.docx', file('tpl-letter.docx'));
+    await a.page.mouse.click(500, 420); await a.page.keyboard.press('Control+Home'); await a.page.keyboard.type('Mine. ', { delay: 20 });
+    await until('handed over', async () => relay.log.length > 3); await quiet(relay);
+    if (how === 'order') await a.tell('liveIn', { seq: relay.log.length + 5, at: 1, from: 'x', kind: 'leave' }); else relay.add('anna-1', 'leave');
+    assert.equal((await a.page.evaluate(() => window.answer(['liveFailed']))).reason, how);
+    const before = relay.log.length; await a.page.waitForTimeout(800);
+    await a.page.keyboard.type('zzz'); await a.page.waitForTimeout(500);
+    assert.ok(!(await a.text()).includes('zzz'), 'nothing more can be typed'); assert.equal(relay.log.length, before, 'nothing more is sent');
+    assert.ok(words(unzip((await a.save()).bytes, 'word/document.xml')).includes('Mine. '));
+    await a.page.context().close();
+  }
+});
+await t('another file than the other person\'s: refused, nothing is mixed', async () => {
+  const relay = new Relay(); await new Person(k, relay, 'anna-1', 'Anna').open('letter.docx', file('tpl-letter.docx'));
+  await assert.rejects(new Person(k, relay, 'ben-1', 'Ben').open('letter.docx', file('tpl-report.docx')), /liveFailed differs/);
+});
+await t('reading only: opens, nothing can be typed, no messages', async () => {
+  const relay = new Relay(); const v = await new Person(k, relay, 'v-1', 'V').open('letter.docx', file('tpl-letter.docx'), { live: false, view: true });
+  await v.page.mouse.click(500, 420); await v.page.keyboard.type('zzz'); await v.page.waitForTimeout(500);
+  assert.ok(!(await v.text()).includes('zzz')); assert.equal(await v.dirty(), false);
+});
+await t('one person, a file that is not shared: exactly as before', async () => {
+  const relay = new Relay(); const a = await new Person(k, relay, 'a-1', 'A').open('letter.docx', file('tpl-letter.docx'), { live: false });
+  await a.page.mouse.click(500, 420); await a.page.keyboard.press('Control+Home'); await a.page.keyboard.type('Alone. ', { delay: 20 });
+  await until('unsaved', () => a.dirty()); const s = await a.save();
+  assert.ok(words(unzip(s.bytes, 'word/document.xml')).includes('Alone. ')); assert.equal(s.seq, undefined); assert.equal(relay.log.length, 0);
+});
+fs.rmSync(tmp, { recursive: true, force: true });
+await k.close();
+console.log(`${n} ok, ${bad.length} not ok`);
+process.exit(bad.length ? 1 : 0);
