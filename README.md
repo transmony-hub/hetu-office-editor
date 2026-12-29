@@ -30,7 +30,10 @@ leaves the browser.
   * catches Ctrl+S / Cmd+S in the editor and asks the app to save (`requestSave`); the other Office keys are the
     editor's own ([docs/SHORTCUTS.md](docs/SHORTCUTS.md));
   * stands in for the ONLYOFFICE document server for one person (licence, open, locks, save acknowledgements), in the
-    page, keeping nothing.
+    page, keeping nothing;
+  * (30 Dec 2026) lets several people write in one file: `bridge/hetu/together.js` holds the document server's rules (who
+    holds what, whose turn it is) and runs in every browser over one numbered order of messages. The app locks each message;
+    its server only numbers it and never sees a document.
 * `patches/sdkjs/`: **our only changes to ONLYOFFICE's code**, three small hooks that do nothing unless the page holding
   the editor offers the bridge:
   * `0001-hetu-local-socket.patch`: in `common/editorscommon.js`, `getSocketIO()` returns the bridge's stand-in
