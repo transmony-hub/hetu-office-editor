@@ -104,6 +104,8 @@
     this.lastIndex = 0;
     this.changes = [];
     this.locks = {};
+    this.refused = []; // { to, holder, user, block }: a lock that was not given, until its holder lets go
+    this.past = []; // locks that were given back: { from, user, block, until (the number of that message) }
     this.saveLock = null; // { from, until }
     this.partial = null; // a big change that comes in parts: { from, start, list }
     this.waitFor = null; // the first editor, who must hand over his changes before the second may start
@@ -210,6 +212,7 @@
     if (!this.person(from)) return;
     this.people = this.people.filter(function (p) { return p.from !== from; });
     this.waiting = this.waiting.filter(function (x) { return x !== from; });
+    this.refused = this.refused.filter(function (r) { return r.to !== from; });
     if (this.saveLock && this.saveLock.from === from) this.saveLock = null;
     if (this.partial && this.partial.from === from) this.partial = null; // half a change is no change
     this.releaseLocks(from, at);
@@ -218,46 +221,92 @@
   };
 
   // ---- locks ----
+  // Changed by TRANSMONY (30 Dec 2026): an editor asks for a lock and may go on before it has the answer. The document
+  // server gives the same cells to two people when both ask within one round trip (it compares only the ids, which are
+  // random for cells); each then has the other's value on the screen, for good. Here the second one is refused:
+  //   - the wanted place meets a lock that somebody else has now, or
+  //   - somebody else had it and changed it, and the asker had not been given that yet when he asked (d.seen).
+  // The asker hears who has it (as if the lock had been there before he asked) and is told again when it is free.
   Room.prototype.takeLocks = function (from) {
-    var gone = [];
+    var out = [];
     for (var k in this.locks) if (has(this.locks, k) && this.locks[k].from === from) {
-      gone.push(this.locks[k]);
+      out.push(this.locks[k]);
+      this.past.push({ from: from, user: this.locks[k].user, block: this.locks[k].block, until: this.seq });
       delete this.locks[k];
     }
-    return gone;
+    if (this.past.length > 400) this.past = this.past.slice(-400);
+    return out;
   };
   function gone(list, at) {
     return list.map(function (e) { return { block: copy(e.block), user: e.user, time: at, changes: null }; });
   }
+  // What to: hears when holder lets go: the holder's locks and the ones that to: had wanted.
+  Room.prototype.freedFor = function (to, holder, list) {
+    var mine = this.refused.filter(function (r) { return r.to === to && r.holder === holder; });
+    this.refused = this.refused.filter(function (r) { return mine.indexOf(r) < 0; });
+    return list.concat(mine);
+  };
   Room.prototype.releaseLocks = function (from, at) {
     var t = this; var list = this.takeLocks(from);
     if (!list.length) return;
     this.emit(from, { type: 'releaseLock', locks: gone(list, at) });
-    this.others(from, function (p) { t.emit(p.from, { type: 'releaseLock', locks: gone(list, at) }); });
+    this.others(from, function (p) { t.emit(p.from, { type: 'releaseLock', locks: gone(t.freedFor(p.from, from, list), at) }); });
+  };
+  Room.prototype.meets = function (want, old) {
+    if (!want || !old) return false;
+    if (this.kind === 'word') return want === old;
+    if (this.kind === 'slide') return slideMeets(want, old);
+    if (want.type === EL.Sheet && old.type === EL.Sheet) return true;
+    return want.sheetId === old.sheetId && cellMeets(want, old);
+  };
+  Room.prototype.holder = function (from, block, seen) {
+    for (var k in this.locks) if (has(this.locks, k) && this.locks[k].from !== from && this.meets(block, this.locks[k].block)) {
+      return { from: this.locks[k].from, user: this.locks[k].user, now: true };
+    }
+    for (var i = this.past.length - 1; i >= 0; i--) {
+      var p = this.past[i];
+      if (p.until <= seen) break; // he had been given everything from here on back
+      if (p.from !== from && this.meets(block, p.block)) return { from: p.from, user: p.user, now: false };
+    }
+    return null;
   };
   Room.prototype.getLock = function (from, d, at) {
     var t = this;
     var blocks = Array.isArray(d.block) ? d.block : [];
-    var fresh = {}; var clash = false;
-    blocks.forEach(function (b) {
-      var id = String((b && b.guid) || b);
-      fresh[id] = { time: at, user: t.userOf(from).id, from: from, block: copy(b) };
-    });
-    var added = {};
-    for (var id in fresh) if (has(fresh, id)) {
-      if (has(this.locks, id)) clash = true;
-      else { this.locks[id] = fresh[id]; added[id] = true; }
-    }
-    // As the document server: only when a wanted lock was there already are the blocks compared.
-    if (clash && this.kind !== 'word' && !this.mayLock(from, blocks, fresh)) {
-      for (var a in added) if (has(added, a)) delete this.locks[a];
+    var user = this.userOf(from).id;
+    var seen = typeof d.seen === 'number' ? d.seen : this.seq;
+    var no = [];
+    blocks.forEach(function (b) { var h = t.holder(from, b, seen); if (h) no.push({ to: from, holder: h.from, user: h.user, now: h.now, block: copy(b) }); });
+    var ok = !no.length;
+    if (ok) {
+      var fresh = {}; var clash = false; var added = {};
+      blocks.forEach(function (b) { fresh[String((b && b.guid) || b)] = { time: at, user: user, from: from, block: copy(b) }; });
+      for (var id in fresh) if (has(fresh, id)) {
+        if (has(this.locks, id)) clash = true;
+        else { this.locks[id] = fresh[id]; added[id] = true; }
+      }
+      // As the document server: only when a wanted lock was there already are the blocks compared.
+      if (clash && this.kind !== 'word' && !this.mayLock(from, blocks, fresh)) {
+        for (var a in added) if (has(added, a)) delete this.locks[a];
+      }
     }
     var all = {};
     for (var k in this.locks) if (has(this.locks, k)) {
       all[k] = { time: this.locks[k].time, user: this.locks[k].user, block: this.locks[k].block };
     }
-    this.emit(from, { type: 'getLock', locks: copy(all) });
-    this.others(from, function (p) { t.emit(p.from, { type: 'getLock', locks: copy(all) }); });
+    if (ok) {
+      this.emit(from, { type: 'getLock', locks: copy(all) });
+      this.others(from, function (p) { t.emit(p.from, { type: 'getLock', locks: copy(all) }); });
+      return;
+    }
+    // The editor waits for an answer to exactly the ids it asked for: all of them belong to the other person for now.
+    var why = no[0];
+    no = blocks.map(function (b) { return { to: from, holder: why.holder, user: why.user, block: copy(b) }; });
+    var mine = copy(all);
+    no.forEach(function (n) { mine[String((n.block && n.block.guid) || n.block)] = { time: at, user: n.user, block: n.block }; });
+    this.emit(from, { type: 'getLock', locks: mine, hetuRefused: true });
+    if (why.now) this.refused = this.refused.concat(no);
+    else this.emit(from, { type: 'releaseLock', locks: gone(no, at) });
   };
   Room.prototype.mayLock = function (from, blocks, fresh) { // _checkLockExcel, _checkLockPresentation
     if (!blocks.length) return false;
@@ -335,11 +384,11 @@
     if (this.kind === 'cell' && d.isExcel && d.isCoAuthoring !== false && d.excelAdditionalInfo) {
       this.moveLocks(from, d.excelAdditionalInfo);
     }
-    var freed = d.releaseLocks ? gone(this.takeLocks(from), at) : [];
+    var freed = d.releaseLocks ? this.takeLocks(from) : [];
     this.others(from, function (p) {
       t.emit(p.from, {
         type: 'saveChanges', changes: copy(part.list), changesIndex: end, syncChangesIndex: end, endSaveChanges: true,
-        locks: copy(freed), excelAdditionalInfo: d.excelAdditionalInfo
+        locks: gone(t.freedFor(p.from, from, freed), at), excelAdditionalInfo: d.excelAdditionalInfo
       });
     });
     if (d.unlock && this.waitFor === from) this.endWait(at);

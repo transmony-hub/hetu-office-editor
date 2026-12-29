@@ -59,7 +59,7 @@
  *      - liveOut: one piece (at most LIVE_PIECE bytes) of a message; the app sends the pieces one after the other.
  *      - livePass: where the person's cursor is; not kept, may be lost.
  *      - liveFailed reason: differs (the opened file is not the same as the other person's: other version of the editor)
- *        | order (a message is missing) | lost (away too long, somebody else went on) | big (too much at once).
+ *        | again (we both wrote in the same cell in the same moment: open the file again) | order (a message is missing) | lost (away too long, somebody else went on) | big (too much at once).
  *        The file then stays open for reading and for a copy; nothing more is sent.
  *      - saved { seq }: every change up to that number is in the file that was handed over.
  *
@@ -1007,9 +1007,9 @@
     pictureName: function (ext) {
       return 'media/hetu' + (live && live.index ? live.index + 'x' : '') + (++this.imageN) + '.' + ext;
     },
-    send: function (obj, had) {
+    send: function (obj, had, before) {
       var s = this.socket;
-      if (s) s._deliver(obj, had);
+      if (s) s._deliver(obj, had, before);
       else if (had) had();
     },
     license: function () {
@@ -1258,6 +1258,8 @@
       saving: false, // my change is on its way: the editor's own repeat after a minute is not sent again
       given: 0, taken: 0, // the last change of the other person given to my editor / put into the file by it
       waiting: 0, // messages for my editor that it has not had yet
+      inCell: false, // a cell is being typed in
+      fed: 0, // the number of the last one it has had
       savedTo: 0, askedAt: 0, cursorAt: 0, cursorTimer: null, cursor: null
     };
     live.room = new window.HetuOfficeRoom({
@@ -1383,7 +1385,7 @@
           releaseLocks: data.releaseLocks } });
         return;
       case 'getLock':
-        return liveSend({ t: 'm', d: { type: data.type, block: data.block } });
+        return liveSend({ t: 'm', d: { type: data.type, block: data.block, seen: live.fed } });
       case 'isSaveLock':
         // The editor would ask after every key. Half a second between two rounds is enough for the eye.
         setTimeout(function (l) {
@@ -1423,14 +1425,33 @@
     var l = live;
     if (change) l.given = change;
     l.waiting += 1;
-    server.send(msg, function () { l.waiting -= 1; });
+    var number = live.room.seq;
+    if (msg.hetuRefused) {
+      delete msg.hetuRefused;
+      server.send(msg, function () { l.waiting -= 1; l.fed = number; }, liveRefused);
+      return;
+    }
+    server.send(msg, function () { l.waiting -= 1; l.fed = number; });
     if (msg.type === 'auth') server.handOver(msg.openedAt);
+  }
+  // Just before the editor hears that a place belongs to the other person. While a cell is being typed in, the editor
+  // closes it without taking the value; every other action waits for the answer. But a cell that was typed and left
+  // within that moment is in my sheet already, and the editor has no way back: the file is opened again (reason "again"),
+  // so that both see the same. What I typed in that moment is gone; the app says so.
+  function liveRefused() {
+    if (!live || live.ended || kind.documentType !== 'cell') return;
+    var api = editorApi();
+    try { if (!live.inCell && api.asc_isDocumentCanSave()) liveFail('again'); } catch (e) { liveFail('again'); }
   }
   // True when my editor has put everything it was given into the file.
   function liveSettled() { return live.waiting === 0 && !live.saving && live.taken >= live.given; }
   function liveWatch() {
     try {
       editorApi().asc_registerCallback('asc_onApplyChanges', function () { if (live) live.taken = live.given; });
+      if (kind.documentType === 'cell') {
+        // 0 = the cell is closed, everything else = it is being typed in (c_oAscCellEditorState)
+        editorApi().asc_registerCallback('asc_onEditCell', function (s) { if (live) live.inCell = s !== 0; });
+      }
       return true;
     } catch (e) { return false; }
   }
@@ -1515,10 +1536,11 @@
       try { list[i](arg); } catch (e) { if (window.console) console.error('Hetu Office:', e); }
     }
   };
-  FakeSocket.prototype._deliver = function (obj, had) {
+  FakeSocket.prototype._deliver = function (obj, had, before) {
     var self = this;
     obj = JSON.parse(JSON.stringify(obj)); // a copy, as over a socket (nothing shared between the two pages)
     setTimeout(function () {
+      if (before) before();
       if (self.connected && server.socket === self) self._fire('message', obj);
       if (had) had();
     }, 0);

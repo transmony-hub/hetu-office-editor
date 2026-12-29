@@ -81,6 +81,7 @@ await t('docs: a picture of one is seen and saved by the other', async () => {
 const cell = async (p, ref, text) => { await p.inner.evaluate((r) => { const api = window.Asc.editor; api.asc_findCell(r); }, ref); await p.page.waitForTimeout(150); await p.page.keyboard.type(text, { delay: 15 }); await p.page.keyboard.press('Enter'); };
 await t('sheets: two cells at the same time, a formula follows, and a row put in moves the other person\'s work', async () => {
   const { a, b, relay } = await two('sheet.xlsx', 'blank.xlsx');
+  await a.page.waitForTimeout(800); // a sheet takes no keys in the first moment after it opened, also for one person alone
   for (const p of [a, b]) await p.page.mouse.click(400, 400);
   await Promise.all([cell(a, 'A1', '100'), cell(b, 'B1', '250')]);
   await cell(a, 'C1', '=A1+B1');
@@ -92,20 +93,40 @@ await t('sheets: two cells at the same time, a formula follows, and a row put in
   await a.inner.evaluate(() => { const api = window.Asc.editor; api.asc_findCell('A1'); api.asc_insertCells(window.Asc.c_oAscInsertOptions.InsertRows); });
   await until('moved at both', async () => (await val(a, 'C2')) === '251' && (await val(b, 'C2')) === '251');
   await cell(b, 'B2', '9'); await until('10 at both', async () => (await val(a, 'C2')) === '10' && (await val(b, 'C2')) === '10');
-  // The same cell at the same moment: one of the two stays, the same one on both screens.
-  await Promise.all([cell(a, 'E5', '111'), cell(b, 'E5', '222')]); await quiet(relay);
-  await until('E5 the same', async () => { const [x, y] = [await val(a, 'E5'), await val(b, 'E5')]; return x === y && ['111', '222'].includes(x); });
   const s = await a.save(); assert.match(unzip(s.bytes, 'xl/worksheets/sheet1.xml'), /<f[^>]*>A2\+B2<\/f>/);
+});
+await t('sheets: the same cell at the same moment: one person gets it, both screens end the same', async () => {
+  const { a, b, relay } = await two('sheet.xlsx', 'blank.xlsx');
+  await a.page.waitForTimeout(800);
+  for (const p of [a, b]) await p.page.mouse.click(400, 400);
+  // As people type: Ben is still in the cell when he hears that it is Anna's. His cell closes, his value is not taken.
+  const slow = async (p, text) => { await p.inner.evaluate(() => window.Asc.editor.asc_findCell('E5')); await p.page.waitForTimeout(150); await p.page.keyboard.type(text, { delay: 250 }); await p.page.keyboard.press('Enter'); };
+  await Promise.all([slow(a, '111'), slow(b, '222')]);
+  const x = await alike(a, b, 'E5'); assert.equal((x.match(/"111"|"222"/g) || []).length, 1, x);
+  // Faster than the line (a robot, or a very slow line): Ben's value is in his sheet before he hears it. His page says so
+  // and opens the file again; then both have the same.
+  let ben = b; let again = 0;
+  for (let i = 0; i < 6 && again < 2; i++) {
+    const ref = `F${7 + i}`; const [x1, y1] = [`33${i}`, `44${i}`];
+    await Promise.all([cell(a, ref, x1), cell(ben, ref, y1)]); await quiet(relay); await a.page.waitForTimeout(800);
+    assert.equal(await a.page.evaluate(() => got.some((g) => g.type === 'liveFailed')), false, 'Anna, with the quicker line, just goes on');
+    if (await ben.page.evaluate(() => got.some((g) => g.type === 'liveFailed' && g.reason === 'again'))) {
+      again++; await ben.close(); ben = await new Person(k, relay, `ben-${2 + i}`, 'Ben', { lag: 110 }).open('sheet.xlsx', file('blank.xlsx')); await ben.page.waitForTimeout(800); await ben.page.mouse.click(400, 400);
+    }
+    const y = await alike(a, ben, ref); assert.ok(y.includes(x1) !== y.includes(y1), y);
+  }
+  assert.ok(again > 0, 'the case came up');
 });
 await t('slides: both write on a slide; the other sees it; saved by one with both', async () => {
   const { a, b, relay } = await two('talk.pptx', 'tpl-pitch.pptx');
-  const write = async (p, i, text) => { await p.inner.evaluate(([ix, s]) => { const api = window.editor; const pres = api.getJsApi().GetPresentation(); void pres; api.WordControl.m_oLogicDocument.Set_CurPage ? api.WordControl.GoToPage(ix) : 0; void s; }, [i, text]).catch(() => {}); };
-  await write(a, 0, '');
-  await a.page.mouse.dblclick(720, 430); await a.page.keyboard.press('End'); await a.page.keyboard.type(' ANNA', { delay: 30 });
-  await until('Ben sees it', async () => (await b.text()).includes('ANNA'));
-  await b.page.mouse.dblclick(720, 520); await b.page.keyboard.press('End'); await b.page.keyboard.type(' BEN', { delay: 30 });
+  const title = async (p, thumb, text) => { // the title of a slide, chosen in the list on the left
+    await p.page.mouse.click(175, thumb); await p.page.waitForTimeout(500);
+    await p.page.mouse.click(450, 262); await p.page.waitForTimeout(200); await p.page.keyboard.press('End'); await p.page.keyboard.type(text, { delay: 40 });
+  };
+  await a.page.waitForTimeout(800);
+  await Promise.all([title(a, 330, ' ANNA'), title(b, 460, ' BEN')]);
   await alike(a, b, 'ANNA', 'BEN'); await quiet(relay);
-  const s = await a.save(); assert.ok(/ANNA/.test(unzip(s.bytes, 'ppt/slides/slide1.xml')));
+  const s = await a.save(); assert.ok(/ANNA/.test(unzip(s.bytes, 'ppt/slides/slide*.xml')) && /BEN/.test(unzip(s.bytes, 'ppt/slides/slide*.xml')));
 });
 await t('one goes away (closed, or the line is gone): the other goes on, saves, and is alone again', async () => {
   const { a, b, relay } = await two('letter.docx', 'tpl-letter.docx');
