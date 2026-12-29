@@ -13,7 +13,7 @@
  *      app -> editor: open { name, bytes } | save | clean | close | export { id, format, purpose }
  *                     | askRead { id } | askApply { id, bytes } | askUndo { id }
  *    and, only for a file that two people have open (OF-60, 30 Dec 2026, together.js):
- *      editor -> app: liveOut { bytes } | livePass { bytes } | liveFailed { reason } | saved carries seq
+ *      editor -> app: ready carries live: "1" | liveOut { bytes } | livePass { bytes } | liveFailed { reason } | saved carries seq
  *      app -> editor: open carries view: true (reading only) and live { me, id, name }
  *                     | liveIn { seq, at, from, kind, bytes } | livePass { from, bytes } | liveSaved { seq }
  *                     | liveEnd { reason }
@@ -1573,7 +1573,7 @@
   // ---------------------------------------------------------------------------------------------------------------
   wipeStorage();
   if (window.parent !== window && window.DocsAPI && window.DocsAPI.DocEditor) {
-    post('ready');
+    post('ready', window.HetuOfficeRoom ? { live: '1' } : undefined);
   } else if (window.parent !== window) {
     post('error', { reason: 'editor files missing' });
   }
