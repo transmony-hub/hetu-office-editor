@@ -128,6 +128,46 @@ await t('slides: both write on a slide; the other sees it; saved by one with bot
   await alike(a, b, 'ANNA', 'BEN'); await quiet(relay);
   const s = await a.save(); assert.ok(/ANNA/.test(unzip(s.bytes, 'ppt/slides/slide*.xml')) && /BEN/.test(unzip(s.bytes, 'ppt/slides/slide*.xml')));
 });
+// Both work at once without looking: random keys, new lines, deleting, bold, undo. In the end both have the same file.
+let z = Number(process.env.SEED || 5); const rnd = (m) => { z = (z * 1103515245 + 12345) & 0x7fffffff; return z % m; };
+const wild = async (p, tag, times, kindOf) => {
+  const kb = p.page.keyboard;
+  for (let i = 0; i < times; i++) {
+    switch (rnd(kindOf === 'cell' ? 7 : 11)) {
+      case 0: case 1: await kb.type(`${tag}${i} `, { delay: 25 }); if (kindOf === 'cell') await kb.press('Enter'); break;
+      case 2: await kb.press(kindOf === 'cell' ? 'Delete' : 'Backspace'); break;
+      case 3: await kb.press(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'][rnd(4)]); break;
+      case 4: await kb.press('Control+z'); break;
+      case 5: await kb.press('Control+b'); break;
+      case 6: await kb.press(['ArrowDown', 'ArrowRight'][rnd(2)]); if (kindOf === 'cell') { await kb.type(`=SUM(A1:B${1 + rnd(4)})`, { delay: 15 }); await kb.press('Enter'); } break;
+      case 7: await kb.press('Enter'); break;
+      case 8: await kb.press('Control+Shift+ArrowLeft'); await kb.press('Delete'); break;
+      case 9: await kb.press(['Home', 'End'][rnd(2)]); break;
+      default: await kb.type(tag.repeat(3), { delay: 25 });
+    }
+    await p.page.waitForTimeout(rnd(120));
+  }
+};
+await t('docs: 2 x 70 random actions at once (typing, deleting, new lines, bold, undo): the same words and the same look at the end', async () => {
+  const { a, b, relay } = await two('letter.docx', 'tpl-letter.docx');
+  for (const [p, y] of [[a, 400], [b, 640]]) await p.page.mouse.click(500, y);
+  await Promise.all([wild(a, 'A', 70, 'word'), wild(b, 'b', 70, 'word')]); await quiet(relay);
+  await alike(a, b); const [x, y] = [await a.save(), await b.save()];
+  assert.equal(unzip(x.bytes, 'word/document.xml').replace(/ w14:paraId="[^"]*"| w:rsid\w*="[^"]*"/g, ''), unzip(y.bytes, 'word/document.xml').replace(/ w14:paraId="[^"]*"| w:rsid\w*="[^"]*"/g, ''));
+});
+await t('sheets: 2 x 45 random actions at once: the same cells at the end', async () => {
+  const { a, b, relay } = await two('sheet.xlsx', 'blank.xlsx'); await a.page.waitForTimeout(800);
+  for (const [p, x] of [[a, 100], [b, 360]]) await p.page.mouse.click(x, 200);
+  await Promise.all([wild(a, '1', 45, 'cell'), wild(b, '2', 45, 'cell')]); await quiet(relay);
+  let c = b;
+  for (const p of [a, b]) if (await p.page.evaluate(() => got.some((g) => g.type === 'liveFailed'))) { await p.close(); c = await new Person(k, relay, 'x-9', 'X').open('sheet.xlsx', file('blank.xlsx')); if (p === a) { await alike(b, c); return; } }
+  await alike(a, c);
+});
+await t('slides: 2 x 40 random actions at once on two slides: the same words at the end', async () => {
+  const { a, b, relay } = await two('talk.pptx', 'tpl-pitch.pptx'); await a.page.waitForTimeout(800);
+  for (const [p, y] of [[a, 460], [b, 330]]) { await p.page.mouse.click(175, y); await p.page.waitForTimeout(500); await p.page.mouse.click(500, 380); await p.page.waitForTimeout(300); }
+  await Promise.all([wild(a, 'A', 40, 'slide'), wild(b, 'b', 40, 'slide')]); await quiet(relay); await alike(a, b);
+});
 await t('one goes away (closed, or the line is gone): the other goes on, saves, and is alone again', async () => {
   const { a, b, relay } = await two('letter.docx', 'tpl-letter.docx');
   await a.page.mouse.click(500, 420); await a.page.keyboard.press('Control+Home'); await a.page.keyboard.type('One. ', { delay: 20 });
