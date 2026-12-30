@@ -10,6 +10,9 @@
   Print, pictures from a file). `patches/web-apps/`:
   Download as lists only the bridge's formats inside Hetu. `patches/x2t/`: our
   change to the converter (UTF-8 / UTF-16 text without ICU, for CSV).
+* `bridge/hetu/ask.js` (29 Dec 2026): the "Ask Hetu" bar's part in the file: read the text, apply what the person accepted
+  as ONE undo step, take it back. Only fixed program text runs in the editor; the app's data goes in as JSON. After a change
+  run `tests/engine/ask.engine.mjs` (the real engine from its public source, in Chrome; its first lines say how).
 * `tools/assemble.mjs`, `.github/workflows/build.yml`: build and checks. `tests/bridge.test.mjs`: bridge tests.
   `tools/x2t-smoke.cjs`: checks a built x2t (CSV keeps Arabic and Hindi).
 
@@ -18,6 +21,9 @@
   navigation, no network except this editor's own files.
 * 19 Dec 2026 (Mukul): files work like MS Office: Ctrl+S saves (through the app), Download as (own type, PDF, CSV for
   sheets) and Print make the copy in the browser and hand it to the app (`exported`). docs/SHORTCUTS.md lists the keys.
+
+* 28 Dec 2026 (Mukul, picture approved 22:23): "Ask Hetu" in Hetu Docs, Sheets and Slides. Nothing in the file changes before
+  the person presses "Use it"; the text goes to the app only when the person asks.
 
 ## How to test and release
 * `node --test tests/` (no packages). Every pull request runs the full build in GitHub Actions.

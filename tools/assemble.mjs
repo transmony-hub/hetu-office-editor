@@ -7,7 +7,7 @@
 //
 // The site:
 //   index.html                     the bridge page (no-cache; the only file outside v/)
-//   v/<build>/hetu/                bridge.js, origins.js, bridge.css, build.json
+//   v/<build>/hetu/                bridge.js, ask.js, origins.js, bridge.css, build.json
 //   v/<build>/web-apps/ sdkjs/     the ONLYOFFICE editors as built
 //   v/<build>/fonts/               fonts (ONLYOFFICE core-fonts only)
 //   v/<build>/x2t/                 the converter (WebAssembly)
@@ -159,6 +159,7 @@ const must = [
   'sdkjs/common/AllFonts.js',
   'x2t/x2t.js',
   'x2t/x2t.wasm',
+  'hetu/ask.js',
   'hetu/bridge.js',
   'hetu/origins.js',
   'hetu/build.js'
