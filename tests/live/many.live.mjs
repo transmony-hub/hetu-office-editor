@@ -1,6 +1,7 @@
 // 31 Dec 2026 (OF-60): three and four people at once, long files, tables and pictures, a line that is gone for a minute, saving
 // while the others write, taking back. Real browser pages, the real editor. How to run: kit.mjs (MADE = the folder of make-files.py).
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { kit, suite, Relay, Person, until, file, words, alike, allAlike, quiet, cell } from './kit.mjs';
 
 const k = await kit();
@@ -16,6 +17,7 @@ const behind = async (p, what, mark = false) => {
 const onSlide = async (p, slide) => { await p.inner.evaluate((n) => window.editor.goToPage(n), slide); await p.page.waitForTimeout(500); await p.page.mouse.click(420, 335); await p.page.waitForTimeout(250); await p.page.keyboard.press('End'); };
 const type = (p, text, delay = 45) => p.page.keyboard.type(text, { delay });
 const doc = (s) => words(unzip(s.bytes, 'word/document.xml'));
+const pdfText = (b) => execFileSync('pdftotext', ['-', '-'], { input: b, encoding: 'utf8' });
 const plain = (xml) => xml.replace(/ w14:paraId="[^"]*"| w14:textId="[^"]*"| w:rsid\w*="[^"]*"/g, '');
 const fine = async (list) => { for (const p of list) assert.equal(await p.page.evaluate(() => got.filter((g) => /liveFailed|error/.test(g.type)).map((g) => g.type + ' ' + g.reason).join()), '', `${p.name} was not stopped`); };
 const val = (p, r) => p.inner.evaluate((x) => window.Asc.editor.getJsApi().GetActiveSheet().GetRange(x).GetText(), r);
@@ -35,7 +37,9 @@ await t('docs, 4 people: everybody writes in another paragraph at once, then all
 await t('sheets, 4 people: 40 cells at once in four columns, one sum over all of them', async () => {
   const { all, relay } = await group('s.xlsx', 'blank.xlsx', FOUR); await all[0].page.waitForTimeout(800);
   for (const p of all) await p.page.mouse.click(400, 400);
-  await cell(all[3], 'F1', '=SUM(A1:D10)');
+  // Slowly and with a pause: the editor's list of formula names (after the "D") comes a moment later, and an Enter typed faster than any
+  // person would choose from it, also for one person alone.
+  await all[3].inner.evaluate(() => window.Asc.editor.asc_findCell('F1')); await type(all[3], '=SUM(A1:D10)', 90); await all[3].page.waitForTimeout(600); await all[3].page.keyboard.press('Enter'); await all[3].page.waitForTimeout(600);
   await Promise.all(all.map(async (p, i) => { for (let r = 1; r <= 10; r++) await cell(p, 'ABCD'[i] + r, String((i + 1) * r)); }));
   await allAlike(all); await quiet(relay); await fine(all);
   for (const p of all) assert.equal(await val(p, 'F1'), '550', await p.text());
@@ -117,8 +121,9 @@ await t('docs: Ctrl+Z takes back my own words, never the other person\'s', async
   const { a, b, relay } = await two('m.docx', 'mixed.docx'); await behind(a, 'Opening words.'); await behind(b, 'Closing words.');
   await Promise.all([type(a, ' From Anna'), type(b, ' From Ben')]); await alike(a, b, ' From Anna', ' From Ben'); await quiet(relay);
   for (let i = 0; i < 14 && (await a.text()).includes('words. F'); i++) { await a.page.keyboard.press('Control+z'); await a.page.waitForTimeout(150); }
-  await quiet(relay); let x = await alike(a, b, ' From Ben', 'Opening words.'); assert.ok(!x.includes('Anna'), 'Anna\'s words are gone at both'); 
-  await a.page.keyboard.press('Control+y'); await a.page.waitForTimeout(300); for (let i = 0; i < 14; i++) await a.page.keyboard.press('Control+y'); await quiet(relay); x = await alike(a, b, ' From Anna', ' From Ben'); await fine([a, b]);
+  await quiet(relay); const x = await alike(a, b, ' From Ben', 'Opening words.'); assert.ok(!x.includes('Anna'), 'Anna\'s words are gone at both'); 
+  // Ctrl+Y: the editor has no "again" while several people write (ONLYOFFICE's fast mode); it must do no harm.
+  for (let i = 0; i < 3; i++) await a.page.keyboard.press('Control+y'); await quiet(relay); await alike(a, b, ' From Ben', 'Opening words.'); await fine([a, b]);
 });
 await t('sheets: Ctrl+Z takes back my own cells, never the other person\'s', async () => {
   const { a, b, relay } = await two('s.xlsx', 'blank.xlsx'); await a.page.waitForTimeout(800); for (const p of [a, b]) await p.page.mouse.click(400, 400);
@@ -201,6 +206,21 @@ await t('Ask Hetu is not there while several people have the file open, and is t
     for (const type of ['askRead', 'askApply', 'askUndo']) { await a.tell(type, { id: 'q1' }); const r = await a.page.evaluate(() => window.answer(['askText', 'askDone', 'askFailed'])); assert.deepEqual([r.type, r.reason], ['askFailed', 'format'], `${type}: refused, no text goes out`); }
     for (const c of k.browser.contexts()) await c.close().catch(() => {});
     const o = await new Person(k, new Relay(), 'o-1', 'O').open(name, file(from), { live: false }); assert.equal(o.opened.ask, '1'); await o.tell('askRead', { id: 'q2' }); assert.equal((await o.page.evaluate(() => window.answer(['askText', 'askFailed']))).type, 'askText'); await o.page.context().close();
+  }
+});
+// ---- one person alone, and copies while several people have it open ----
+await t('one person alone, and two together: save, Ctrl+S, download, PDF, CSV and print of all three kinds', async () => {
+  for (const live of [false, true]) for (const [name, from, inner] of [['m.docx', 'mixed.docx', 'word/document.xml'], ['s.xlsx', 'mixed.xlsx', 'xl/sharedStrings.xml'], ['t.pptx', 'mixed.pptx', 'ppt/slides/slide1.xml']]) {
+    const relay = new Relay(); const p = await new Person(k, relay, 'a-1', 'Anna').open(name, file(from), { live }); const ext = p.ext; if (live) await new Person(k, relay, 'b-1', 'Ben').open(name, file(from));
+    await p.page.waitForTimeout(800); if (ext === 'docx') { await behind(p, 'Opening words.'); await type(p, ' WRITTEN', 40); } else if (ext === 'xlsx') { await p.page.mouse.click(400, 600); await cell(p, 'A14', 'WRITTEN'); } else { await onSlide(p, 0); await type(p, ' WRITTEN', 40); }
+    await until('unsaved', () => p.dirty()); await p.page.keyboard.press('Control+s'); assert.equal((await p.page.evaluate(() => window.answer(['requestSave'], 5000))).type, 'requestSave');
+    const s = await p.save(); assert.ok(unzip(s.bytes, inner).includes('WRITTEN'), `${name}: saved`); assert.equal(s.seq === undefined, !live); if (!live) { await p.tell('clean'); assert.equal(relay.log.length, 0, 'nothing goes out'); }
+    for (const [format, purpose] of [[ext, 'download'], ['pdf', 'download'], ...(ext === 'xlsx' ? [['csv', 'download']] : []), ['pdf', 'print']]) {
+      const id = `${format}-${purpose}`; await p.tell('export', { id, format, purpose }); const e = await p.page.evaluate(() => window.answer(['exported', 'exportFailed'], 60000));
+      assert.deepEqual([e.type, e.id, e.format, e.purpose, e.reason], ['exported', id, format, purpose, undefined], `${name} ${id}`); const b = Buffer.from(e.bytes, 'base64');
+      const text = format === 'pdf' ? pdfText(b) : format === 'csv' ? b.toString('utf8') : unzip(e.bytes, inner); assert.ok(text.includes('WRITTEN'), `${name} ${id} has the words`);
+    }
+    await fine([p]); for (const c of k.browser.contexts()) await c.close().catch(() => {});
   }
 });
 await end();
