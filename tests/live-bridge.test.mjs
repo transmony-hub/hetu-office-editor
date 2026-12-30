@@ -1,6 +1,6 @@
 // 31 Dec 2026 (OF-60): bridge.js and together.js together, two pages, a line that is moved by hand. The editor here is only a list of what
-// it was told; the real one: tests/live. What is checked: the editor never waits for the line where it need not (it takes no
-// key while it waits), and nobody's file ever becomes another one because of that.
+// it was told; the real one: tests/live. What is checked: turns, change numbers, the same cell
+// at one moment, and that "Ask Hetu" is not there.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -44,40 +44,20 @@ const wire = () => { const l = { pages: [], seq: 0, log: [], give: (q, e) => q.t
 const lock = (id, c, r) => ({ type: 'getLock', block: [{ guid: id, sheetId: 's', type: 1, subType: null, rangeOrObjectId: { c1: c, r1: r, c2: c, r2: r } }] });
 const over = (list, x = {}) => ({ type: 'saveChanges', changes: JSON.stringify(list), startSaveChanges: true, endSaveChanges: true, isExcel: true, isCoAuthoring: true, deleteIndex: null, releaseLocks: true, ...x });
 const pair = async () => { const l = wire(); const a = await page('a', l); await l.move(); const b = await page('b', l); await l.move(); a.say({ type: 'unLockDocument', unlock: true, deleteIndex: null }); await tick(); await l.move(); a.took(); b.took(); return { l, a, b }; };
-const turn = async (l, p) => { p.say({ type: 'isSaveLock' }); await tick(560); await l.move(); p.took(); p.say({ type: 'isSaveLock' }); await tick(); assert.equal(p.took()[0].saveLock, false); };
+const turn = async (l, p) => { p.say({ type: 'isSaveLock' }); await tick(560); await l.move(); return p.took().find((m) => m.type === 'saveLock').saveLock; };
 
-test('two people: my turn is asked for while the editor goes on; it never waits for the line', async () => {
-  const { l, a, b } = await pair();
-  a.say({ type: 'isSaveLock' }); await tick(); assert.deepEqual(a.took(), [{ type: 'saveLock', saveLock: true }], 'an answer at once: not now');
-  await tick(560); assert.equal(a.out.length, 1); await l.move(); assert.deepEqual(a.took(), [], 'that it is my turn now is not said unasked');
-  a.say({ type: 'isSaveLock' }); await tick(); assert.deepEqual(a.took(), [{ type: 'saveLock', saveLock: false }]);
-  a.say(over(['x', 'y'])); await tick(); const m = a.took(); assert.deepEqual([m[0].type, m[0].index, m[0].syncChangesIndex], ['unSaveLock', 0, 2], 'handed over: the numbers are known before the line has said so');
-  await l.move(); assert.deepEqual(a.took(), [], 'not told twice'); const got = b.took().find((x) => x.type === 'saveChanges'); assert.equal(got.changes.length, 2); assert.equal(got.syncChangesIndex, 2);
-  await turn(l, b); b.say(over(['z'])); await tick(); assert.deepEqual(b.took().map((x) => [x.index, x.syncChangesIndex]), [[2, 3]]); await l.move(); assert.deepEqual([a.failed(), b.failed()], [[], []]);
+test('two people: one turn at a time, the change numbers go up, a page is told of the other\'s changes only', async () => {
+  const { l, a, b } = await pair(); assert.equal(await turn(l, a), false); assert.equal(await turn(l, b), true, 'not while it is Anna\'s turn');
+  a.say(over(['x', 'y'])); await tick(); assert.deepEqual(a.took(), [], 'the line has to say so first'); await l.move();
+  assert.deepEqual(a.took().filter((m) => m.type === 'unSaveLock').map((m) => [m.index, m.syncChangesIndex]), [[0, 2]]); assert.equal(b.took().find((m) => m.type === 'saveChanges').changes.length, 2);
+  assert.equal(await turn(l, b), false); b.say(over(['z'])); await tick(); await l.move(); assert.deepEqual(b.took().filter((m) => m.type === 'unSaveLock').map((m) => [m.index, m.syncChangesIndex]), [[2, 3]]);
+  assert.deepEqual([a.failed(), b.failed()], [[], []]);
 });
-test('a turn that the editor does not use is given back', async () => {
-  const { l, a, b } = await pair(); a.say({ type: 'isSaveLock' }); await tick(560); await l.move();
-  b.say({ type: 'isSaveLock' }); await tick(560); assert.equal(b.out.length, 0, 'Ben waits: it is known to be Anna\'s turn'); await tick(1100); assert.equal(a.out.length, 1); await l.move(); a.took();
-  await turn(l, b); assert.deepEqual([a.failed(), b.failed()], [[], []]);
-});
-test('a cell is given at once; rows wait for the answer; a cell that is known to be somebody else\'s is not given', async () => {
-  const { l, a, b } = await pair();
-  a.cell(1); a.say(lock('g1', 1, 1)); await tick(); assert.equal(a.took()[0].locks.g1.user, 'a1'); await l.move(); assert.equal(a.took().filter((m) => m.locks.g1).length, 0, 'not told twice');
-  assert.equal(b.took()[0].locks.g1.user, 'a1'); b.say(lock('g2', 1, 1)); await tick(); assert.deepEqual(b.took(), []); await l.move(); assert.equal(b.took()[0].locks.g2.user, 'a1');
-  const row = lock('g3', 5, 5); row.block[0].subType = 4; b.say(row); await tick(); assert.deepEqual(b.took(), []); await l.move(); assert.equal(b.took()[0].locks.g3.user, 'b2');
-});
-test('the same cell at one moment: the later one, still typing, has his cell closed without its value', async () => {
-  const { l, a, b } = await pair(); a.cell(1); b.cell(1); a.say(lock('g1', 1, 1)); b.say(lock('g2', 1, 1)); await tick(); b.took();
-  await l.move(a); await l.move(b); assert.deepEqual(b.closed, [true]); assert.deepEqual(a.closed, []); assert.equal(b.took().some((m) => m.locks && m.locks.g2), false); assert.deepEqual([a.failed(), b.failed()], [[], []]);
-});
-test('... and when he has left the cell already, or is in the next one, his file is opened again; nothing of it was handed over', async () => {
-  for (const next of [false, true]) {
-    const { l, a, b } = await pair(); await turn(l, b); // it is even his turn
-    b.say(over([])); await tick(); await l.move(); b.took(); b.say({ type: 'isSaveLock' }); await tick(560); await l.move(); b.took();
-    b.cell(1); b.say(lock('g2', 1, 1)); a.cell(1); a.say(lock('g1', 1, 1)); await tick(); b.cell(0); if (next) b.cell(1); b.took();
-    b.say({ type: 'isSaveLock' }); await tick(); assert.equal(b.took()[0].saveLock, true, 'not before the word about the cell');
-    const n = l.log.length; await l.move(a); await l.move(b); assert.deepEqual(b.failed(), ['again']); assert.deepEqual(a.failed(), []);
-    assert.ok(!l.log.slice(n).some((x) => new TextDecoder().decode(x.b).includes('saveChanges')));
+test('the same cell at one moment: who still types in it hears whose it is; who has left it has his file opened again', async () => {
+  for (const left of [false, true]) {
+    const { l, a, b } = await pair(); a.cell(1); b.cell(1); a.say(lock('g1', 1, 1)); b.say(lock('g2', 1, 1)); await tick(); if (left) { b.cell(0); b.canSave = true; }
+    await l.move(a); await l.move(b); assert.deepEqual(b.failed(), left ? ['again'] : []); assert.deepEqual(a.failed(), []);
+    if (!left) assert.equal(b.took().filter((m) => m.locks && m.locks.g2).at(-1).locks.g2.user, 'a1');
   }
 });
 test('no "Ask Hetu" while several people have the file open', async () => {

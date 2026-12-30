@@ -57,8 +57,6 @@
  *    server. The server can only number them. They come back (liveIn) in the same order to everybody, and the Room of
  *    together.js, the same in every browser, works out the answers. This page still has no network and no key.
  *      - liveOut: one piece (at most LIVE_PIECE bytes) of a message; the app sends the pieces one after the other.
- *        The editor itself does not wait for that way wherever the Room knows the answer already (31 Dec 2026, liveTurn,
- *        liveHandOver, liveEarly): it takes no key while it waits.
  *      - livePass: where the person's cursor is; not kept, may be lost.
  *      - liveFailed reason: differs (the opened file is not the same as the other person's: other version of the editor)
  *        | again (we both wrote in the same cell in the same moment: open the file again) | order (a message is missing) | lost (away too long, somebody else went on) | big (too much at once).
@@ -549,7 +547,7 @@
     blobUrls.forEach(function (u) { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } });
     blobUrls = [];
     mediaFiles = {};
-    if (live) { clearTimeout(live.cursorTimer); clearTimeout(live.turnTimer); }
+    if (live) clearTimeout(live.cursorTimer);
     live = null;
     livePictures = {};
     viewing = false;
@@ -1250,7 +1248,6 @@
   var LIVE_PICTURE = 2000000; // the biggest picture that can be put in while two people have the file open
   var LIVE_CURSOR = 1000; // ms between two cursor messages
   var LIVE_ROUND = 500; // ms between two rounds of handing over my changes
-  var LIVE_KEEP = 1500; // ms that my turn to hand over is kept for an editor that is busy (a cell is being typed in)
 
   function startLive(o) {
     if (!window.HetuOfficeRoom) throw new Error('this editor cannot open a file for two people');
@@ -1265,12 +1262,6 @@
       given: 0, taken: 0, // the last change of the other person given to my editor / put into the file by it
       waiting: 0, // messages for my editor that it has not had yet
       inCell: false, // a cell is being typed in
-      cellN: 0, // which one (counted)
-      early: {}, // locks the editor was given before the answer: id -> the cell that was being typed in (0 = none)
-      turn: '', // my turn to hand over: '' | 'asked' | 'mine'
-      turnTimer: null, turnWait: 0,
-      direct: false, // this round goes the long way: every answer comes over the line (alone, or somebody waits for me)
-      ends: [], // for each round on its way: { eat: the editor has had its answer already, end: which number it was told }
       fed: 0, // the number of the last one it has had
       savedTo: 0, askedAt: 0, cursorAt: 0, cursorTimer: null, cursor: null
     };
@@ -1317,7 +1308,6 @@
     if (!live || live.ended) return;
     live.ended = true;
     clearTimeout(live.cursorTimer);
-    clearTimeout(live.turnTimer);
     if (!quiet) post('liveFailed', { reason: reason });
     // The editor's own way out: the file stays readable, nothing more can be typed.
     server.send({ type: 'drop', code: 4001, description: '' });
@@ -1389,122 +1379,38 @@
         live.joined = true;
         liveSend({ t: 'join', user: { id: live.id, name: live.name }, view: !canEdit(), print: live.print });
         return;
-      case 'saveChanges': return liveHandOver(data);
+      case 'saveChanges':
+        if (data.reSave && live.saving) return; // the first one still comes
+        live.saving = true;
+        liveSend({ t: 'm', d: { type: data.type, changes: data.changes, startSaveChanges: data.startSaveChanges,
+          endSaveChanges: data.endSaveChanges, isCoAuthoring: data.isCoAuthoring, isExcel: data.isExcel,
+          deleteIndex: data.deleteIndex, excelAdditionalInfo: data.excelAdditionalInfo, unlock: data.unlock,
+          releaseLocks: data.releaseLocks } });
+        return;
       case 'getLock':
-        liveEarly(data.block);
         return liveSend({ t: 'm', d: { type: data.type, block: data.block, seen: live.fed } });
-      case 'isSaveLock': return liveTurn();
+      case 'isSaveLock':
+        // The editor would ask after every key. Half a second between two rounds is enough for the eye.
+        setTimeout(function (l) {
+          if (l !== live) return;
+          l.askedAt = Date.now();
+          liveSend({ t: 'm', d: { type: 'isSaveLock' } });
+        }, Math.max(0, live.askedAt + LIVE_ROUND - Date.now()), live);
+        return;
       case 'unSaveLock':
-        live.ends.push({ eat: false });
         return liveSend({ t: 'm', d: { type: data.type } });
       case 'unLockDocument':
         // Asked every time the editor took in a change of the other person: sent only when it says something.
-        if (!data.unlock && !data.isSave && noIndex(data.deleteIndex) && !(data.releaseLocks && liveHasLocks())) return;
-        var now = data.isSave && !live.direct && noIndex(data.deleteIndex);
-        if (data.isSave) live.ends.push({ eat: now });
-        liveSend({ t: 'm', d: { type: data.type, unlock: data.unlock, isSave: data.isSave, deleteIndex: data.deleteIndex,
+        if (!data.unlock && !data.isSave && (data.deleteIndex === null || data.deleteIndex === undefined || data.deleteIndex === -1) &&
+            !(data.releaseLocks && liveHasLocks())) return;
+        return liveSend({ t: 'm', d: { type: data.type, unlock: data.unlock, isSave: data.isSave, deleteIndex: data.deleteIndex,
           releaseLocks: data.releaseLocks } });
-        if (now) server.send({ type: 'unSaveLock', index: -1, time: -1, syncChangesIndex: -1 });
-        return;
       case 'cursor': return liveCursor(data.cursor);
       case 'getMessages': return server.send({ type: 'message' });
       case 'rpc': return livePaths(data);
       default: return; // close, clientLog, extendSession, authChangesAck, forceSaveStart, message
     }
   }
-  function noIndex(i) { return i === null || i === undefined || i === -1; }
-
-  // ---- no waiting for the line while somebody types (31 Dec 2026) ----
-  // The editor takes no key while it waits for an answer of its server: in a spreadsheet "5 Enter 7 Enter" became 57 in one
-  // cell, because the answers travel through Hetu's server and back. So it gets its answers here, at once, wherever the
-  // Room already knows them:
-  //   - my turn to hand over (isSaveLock): "not now" until the turn really is mine, which is asked for meanwhile. The editor
-  //     asks again by itself some 25 times a second and goes on taking keys;
-  //   - handed over (saveChanges): while the turn is mine nobody else can add a change, so the numbers are certain. The Room's
-  //     own answer is compared when it comes; if it ever were another one, the file is closed for writing ("order");
-  //   - a cell (getLock): given at once when nobody has it as far as is known here. Somebody else may have asked a moment
-  //     earlier: then a cell still being typed in is closed without its value, and one already left means "again", as
-  //     before. Nothing is handed over while such an answer is open, so nobody else ever gets a value that was refused.
-  function liveTurn() {
-    var l = live; var r = l.room; var held = r.saveLock;
-    if (l.turn === 'mine') {
-      for (var id in l.early) if (id) return server.send({ type: 'saveLock', saveLock: true });
-      clearTimeout(l.turnTimer);
-      l.turn = '';
-      return server.send({ type: 'saveLock', saveLock: false });
-    }
-    if (l.turn === '' && (r.people.length < 2 || r.waitFor)) l.direct = true;
-    else server.send({ type: 'saveLock', saveLock: true });
-    if (l.turn !== '') return undefined;
-    if (!l.direct && held && held.from !== l.me) { // somebody else's turn: asked when it is over (or after 5 seconds all the same)
-      l.turnWait = l.turnWait || Date.now();
-      if (Date.now() - l.turnWait < 5000) return undefined;
-    }
-    l.turnWait = 0;
-    if (!l.direct) l.turn = 'asked';
-    // Half a second between two rounds is enough for the eye.
-    setTimeout(function () {
-      if (l !== live || l.ended) return;
-      l.askedAt = Date.now();
-      liveSend({ t: 'm', d: { type: 'isSaveLock' } });
-    }, Math.max(0, l.askedAt + LIVE_ROUND - Date.now()));
-    return undefined;
-  }
-  function liveTurnIs(mine) {
-    var l = live;
-    l.turn = mine ? 'mine' : '';
-    if (!mine) return;
-    clearTimeout(l.turnTimer);
-    l.turnTimer = setTimeout(function () { // the editor did not come back for it: the others may
-      if (l !== live || l.ended || l.turn !== 'mine') return;
-      l.turn = '';
-      l.ends.push({ eat: true });
-      liveSend({ t: 'm', d: { type: 'unSaveLock' } });
-    }, LIVE_KEEP);
-  }
-  function liveHandOver(data) {
-    if (data.reSave && live.saving) return; // the first one still comes
-    var end; var from = live.room.changes.length;
-    if (!live.direct && data.startSaveChanges && data.endSaveChanges && noIndex(data.deleteIndex)) {
-      try { end = from + (typeof data.changes === 'string' ? JSON.parse(data.changes) : data.changes).length; } catch (e) { end = undefined; }
-    }
-    live.saving = true;
-    if (data.endSaveChanges) live.ends.push({ eat: end !== undefined, end: end });
-    liveSend({ t: 'm', d: { type: data.type, changes: data.changes, startSaveChanges: data.startSaveChanges,
-      endSaveChanges: data.endSaveChanges, isCoAuthoring: data.isCoAuthoring, isExcel: data.isExcel,
-      deleteIndex: data.deleteIndex, excelAdditionalInfo: data.excelAdditionalInfo, unlock: data.unlock,
-      releaseLocks: data.releaseLocks } });
-    if (end !== undefined) server.send({ type: 'unSaveLock', index: from, time: Date.now(), syncChangesIndex: end });
-  }
-  function liveEarly(blocks) {
-    var r = live.room; var me = r.userOf(live.me);
-    if (kind.documentType !== 'cell' || !me || r.people.length < 2 || r.waitFor || !Array.isArray(blocks) || !blocks.length) return;
-    var plain = blocks.every(function (b) { // cells only; rows, columns, sheets and drawings wait for the answer
-      return b && b.guid && b.type === 1 && (b.subType === null || b.subType === undefined) && !r.holder(live.me, b, live.fed);
-    });
-    if (!plain) return;
-    var locks = {};
-    blocks.forEach(function (b) {
-      live.early[b.guid] = live.inCell ? live.cellN : 0;
-      locks[b.guid] = { time: Date.now(), user: me.id, block: b };
-    });
-    server.send({ type: 'getLock', locks: locks });
-  }
-  // The Room's word about cells that were given early: the editor has had it, unless somebody else was first.
-  function liveEarlyAnswer(msg) {
-    var me = live.room.userOf(live.me); var late = null;
-    for (var id in live.early) if (msg.locks[id]) {
-      if (!me || msg.locks[id].user !== me.id) late = live.early[id];
-      delete live.early[id];
-      delete msg.locks[id];
-    }
-    if (late === null) return true;
-    msg.hetuRefused = false;
-    if (!late || !live.inCell || late !== live.cellN) { liveFail('again'); return false; }
-    try { editorApi().asc_closeCellEditor(true); } catch (e) { liveFail('again'); return false; } // true = without its value
-    return true;
-  }
-
   function liveHasLocks() {
     var l = live.room.locks;
     for (var k in l) if (l[k].from === live.me) return true;
@@ -1517,15 +1423,6 @@
     if (msg.type === 'hetuDiffers') return liveFail('differs');
     if (msg.type === 'hetuLost') return liveFail('lost');
     if (msg.type === 'savePartChanges' || msg.type === 'unSaveLock') live.saving = false;
-    if (msg.type === 'saveLock' && !live.direct) return liveTurnIs(!msg.saveLock);
-    if (msg.type === 'saveLock' && msg.saveLock) live.direct = false;
-    if (msg.type === 'unSaveLock') {
-      var round = live.ends.shift() || { eat: false };
-      if (round.end !== undefined && round.end !== msg.syncChangesIndex) return liveFail('order');
-      live.direct = false;
-      if (round.eat) return undefined;
-    }
-    if (msg.type === 'getLock' && !liveEarlyAnswer(msg)) return undefined;
     if (msg.type === 'auth') live.index = msg.indexUser;
     var change = msg.type === 'saveChanges' ? live.room.seq : 0;
     var l = live;
@@ -1556,11 +1453,7 @@
       editorApi().asc_registerCallback('asc_onApplyChanges', function () { if (live) live.taken = live.given; });
       if (kind.documentType === 'cell') {
         // 0 = the cell is closed, everything else = it is being typed in (c_oAscCellEditorState)
-        editorApi().asc_registerCallback('asc_onEditCell', function (s) {
-          if (!live) return;
-          if (s !== 0 && !live.inCell) live.cellN += 1;
-          live.inCell = s !== 0;
-        });
+        editorApi().asc_registerCallback('asc_onEditCell', function (s) { if (live) live.inCell = s !== 0; });
       }
       return true;
     } catch (e) { return false; }

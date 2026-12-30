@@ -73,7 +73,6 @@ await t('sheets, 3 people: the same cell again and again as people type: always 
 });
 
 await t('sheets, 3 people: numbers typed quickly one under the other (number, Enter, number, Enter): no key is lost, also on a slow line', async () => {
-  // Until 31 Dec 2026 the editor took no key while it waited for an answer over the line: "5 Enter 7 Enter" became 57 in one cell.
   const { all, relay } = await group('s.xlsx', 'blank.xlsx', [60, 150, 250]); await all[0].page.waitForTimeout(800);
   for (const p of all) await p.page.mouse.click(400, 400);
   const N = 25; const col = 'ACE'; const want = (i, r) => String((i + 2) * r + 3);
