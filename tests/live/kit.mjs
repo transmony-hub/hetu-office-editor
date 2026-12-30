@@ -83,7 +83,7 @@ export class Person {
     this.page.on('pageerror', (e) => this.errors.push(String(e.message)));
     this.page.on('console', (m) => { if (m.type() === 'error' || /Hetu Office/.test(m.text())) this.errors.push(m.text()); });
     let out = Promise.resolve();
-    await this.page.exposeFunction('liveOut', (b) => { const due = Date.now() + this.lag; out = out.then(async () => { if (due > Date.now()) await new Promise((ok) => setTimeout(ok, due - Date.now())); this.relay.add(this.me, 'msg', b); }); });
+    await this.page.exposeFunction('liveOut', (b) => { const due = Date.now() + this.lag; out = out.then(async () => { if (due > Date.now()) await new Promise((ok) => setTimeout(ok, due - Date.now())); if (this.heldOut) await this.heldOut; this.relay.add(this.me, 'msg', b); }); });
     await this.page.exposeFunction('livePass', (b) => { this.relay.passes++; for (const p of this.relay.pages.values()) if (p !== this) p.page.evaluate(([f, x]) => window.tell('livePass', { from: f }, x), [this.me, b]).catch(() => {}); });
     await this.page.goto(this.k.app);
     await this.page.evaluate((e) => window.start(e), this.k.editor + '/');
@@ -93,6 +93,7 @@ export class Person {
     if (live) { for (const e of this.relay.log) this.push(e); this.relay.pages.set(this.me, this); }
     const r = await this.page.evaluate(() => window.answer(['opened', 'error', 'liveFailed'], 90000));
     if (r.type !== 'opened') throw new Error(`${this.name}: ${r.type} ${r.reason} ${this.errors.join(' | ')}`);
+    this.opened = r;
     return this;
   }
   get bridge() { return this.page.frames().find((f) => f.url() === this.k.editor + '/'); }
