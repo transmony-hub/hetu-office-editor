@@ -12,6 +12,11 @@
  *                     format, reason } | askText { id, bytes } | askDone { id } | askFailed { id, reason }
  *      app -> editor: open { name, bytes } | save | clean | close | export { id, format, purpose }
  *                     | askRead { id } | askApply { id, bytes } | askUndo { id }
+ *    and, only for a file that two people have open (OF-60, 30 Dec 2026, together.js):
+ *      editor -> app: ready carries live: "1" | liveOut { bytes } | livePass { bytes } | liveFailed { reason } | saved carries seq
+ *      app -> editor: open carries view: true (reading only) and live { me, id, name }
+ *                     | liveIn { seq, at, from, kind, bytes } | livePass { from, bytes } | liveSaved { seq }
+ *                     | liveEnd { reason }
  *    Messages are taken only from window.parent with an allowed origin (hetu/origins.js), and sent only to that
  *    origin (never "*"). After answering save, "dirty: true" is sent again on the next change; "clean" clears the
  *    flag only when nothing changed since that save.
@@ -46,6 +51,17 @@
  *    The third (patches/sdkjs/0003, 19 Dec 2026) hands pictures from a file (Insert > Image > From file, drag and
  *    drop, a picture fill) to window.parent.HetuOfficeUploadImages (below) instead of uploading them: they are kept
  *    in this page, as pasted pictures are.
+ *
+ * 4. Two people in one file (OF-60, 30 Dec 2026; together.js). The editor's own co-editing messages are not answered here
+ *    at once: they go to the app (liveOut), which locks them with the file's own key and sends them through Hetu's
+ *    server. The server can only number them. They come back (liveIn) in the same order to everybody, and the Room of
+ *    together.js, the same in every browser, works out the answers. This page still has no network and no key.
+ *      - liveOut: one piece (at most LIVE_PIECE bytes) of a message; the app sends the pieces one after the other.
+ *      - livePass: where the person's cursor is; not kept, may be lost.
+ *      - liveFailed reason: differs (the opened file is not the same as the other person's: other version of the editor)
+ *        | again (we both wrote in the same cell in the same moment: open the file again) | order (a message is missing) | lost (away too long, somebody else went on) | big (too much at once).
+ *        The file then stays open for reading and for a copy; nothing more is sent.
+ *      - saved { seq }: every change up to that number is in the file that was handed over.
  *
  * Rules (checked in review): no storage (localStorage, IndexedDB, Cache), no navigation, no network except the
  * editor's own files from this address.
@@ -115,6 +131,11 @@
   var busySeqs = {};
   var fontBytes = {}; // font file id -> bytes for x2t (public font files of this editor, kept until the page goes)
 
+  var live = null; // two people in one file (OF-60, 30 Dec 2026): see "Two people in one file" below
+  var livePictures = {}; // path -> address of a picture the other person put in
+  var viewing = false; // opened for reading only (30 Dec 2026, OF-60)
+  function canEdit() { return !!kind && kind.mode === 'edit' && !viewing; }
+
   // ---------------------------------------------------------------------------------------------------------------
   // Storage: the editors keep small UI settings in localStorage. Nothing of the document is kept there, but the rule
   // is "nothing in the browser's storage", so it is wiped when this page starts and when the editor closes, and no
@@ -176,11 +197,15 @@
     appOrigin = e.origin;
     try {
       switch (d.type) {
-        case 'open': onOpen(d.name, d.bytes); break;
+        case 'open': onOpen(d.name, d.bytes, d); break;
         case 'save': onSave(); break;
         case 'clean': onClean(); break;
         case 'close': onClose(); break;
         case 'export': onExport(d); break;
+        case 'liveIn': if (live) liveIn(d); break;
+        case 'livePass': if (live) livePassIn(d); break;
+        case 'liveSaved': if (live) liveSaved(d.seq); break;
+        case 'liveEnd': if (live) liveFail(String(d.reason || 'ended'), true); break;
         case 'askRead': case 'askApply': case 'askUndo': onAsk(d); break;
         default: break;
       }
@@ -282,7 +307,7 @@
     }[e] || 'application/octet-stream';
   }
 
-  function onOpen(name, bytes) {
+  function onOpen(name, bytes, opts) {
     if (state !== 'idle') throw new Error('already ' + state);
     var buf = bytes instanceof ArrayBuffer ? new Uint8Array(bytes)
       : (ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : null);
@@ -293,6 +318,8 @@
     var title = String(name).slice(0, 200);
     docName = title;
     pdfBytes = kind.x2t ? null : buf.slice();
+    viewing = opts && opts.view === true;
+    if (kind.x2t && opts && opts.live && typeof opts.live === 'object') startLive(opts.live);
 
     var prepared = kind.x2t ? loadX2t().then(function (x2t) {
       x2tClear(x2t);
@@ -301,6 +328,7 @@
       fs.writeFile(input, buf);
       var bin = x2tConvert(x2t, input, '/working/Editor.bin');
       fs.unlink(input);
+      if (live) livePrint(bin);
       var urls = { 'Editor.bin': blobUrl(bin) };
       var media = [];
       try { media = fs.readdir('/working/media'); } catch (e) { media = []; }
@@ -363,10 +391,10 @@
         fileType: fileExt,
         key: key,
         permissions: {
-          edit: kind.mode === 'edit',
-          comment: kind.mode === 'edit',
-          review: kind.mode === 'edit',
-          fillForms: kind.mode === 'edit',
+          edit: canEdit(),
+          comment: canEdit(),
+          review: canEdit(),
+          fillForms: canEdit(),
           modifyFilter: true,
           modifyContentControl: true,
           // 19 Dec 2026: File > Download as and Print are on; the copies go to the app (HetuOfficeDownloadAs).
@@ -378,9 +406,9 @@
         }
       },
       editorConfig: {
-        mode: kind.mode,
+        mode: canEdit() ? 'edit' : 'view',
         lang: pickLang(),
-        user: { id: 'hetu', name: 'Hetu' },
+        user: live ? { id: live.id, name: live.name } : { id: 'hetu', name: 'Hetu' },
         coEditing: { mode: 'fast', change: false },
         customization: {
           autosave: true,
@@ -411,11 +439,16 @@
           announceNext = false;
           editorModified = false;
           askStep = null;
-          post('opened', canAsk() ? { ask: '1' } : undefined);
+          var can = {};
+          if (canAsk()) can.ask = '1';
+          if (window.HetuOfficeRoom) can.live = '1';
+          if (live) liveWarm(function () { if (state === 'open') post('opened', can); });
+          else post('opened', can);
         },
         onDocumentStateChange: function (e) {
           if (!e) return;
           editorModified = e.data === true;
+          if (live) return liveDirty();
           if (state === 'open' && e.data === true) setDirty();
         },
         // The editor reports only errors it cannot go on from (web-apps reportError): always passed on.
@@ -440,11 +473,15 @@
   // The editor's state messages come a moment later (they are posted between the frames), hence the first 300 ms,
   // e.g. for the cell that was just finished.
   function editsHandedOver() {
-    return new Promise(function (resolve) {
+    return new Promise(function (resolve, reject) {
       var started = Date.now();
       (function check() {
         var waited = Date.now() - started;
-        if (waited >= 300 && (!editorModified || state !== 'open' || waited > 6000)) return resolve();
+        if (live && !live.ended) {
+          // Everything the other person did must be in the file that is handed over, or it would be missing in the Vault.
+          if (waited >= 300 && !editorModified && liveSettled()) return resolve();
+          if (state !== 'open' || waited > 15000) return reject(new Error('the changes of the other person are not in yet'));
+        } else if (waited >= 300 && (!editorModified || state !== 'open' || waited > 6000)) return resolve();
         setTimeout(check, 100);
       })();
     });
@@ -471,6 +508,7 @@
   function takeFile(api) {
     var bin = api.asc_nativeGetFile();
     if (typeof bin !== 'string' || !bin.length) throw new Error('editor gave no file');
+    var seq = live ? String(live.room.seq) : undefined;
     // Taken now: changes after this point are "after the save".
     changedSinceSave = false;
     announceNext = true;
@@ -485,11 +523,12 @@
       try { fs.unlink('/working/save.bin'); } catch (e) { /* ignore */ }
       try { fs.unlink(out); } catch (e) { /* ignore */ }
       var copy = bytes.slice().buffer;
-      post('saved', { bytes: copy }, [copy]);
+      post('saved', seq === undefined ? { bytes: copy } : { bytes: copy, seq: seq }, [copy]);
     });
   }
 
   function onClean() {
+    if (live) return; // liveSaved says up to where the file is saved
     if (!changedSinceSave) {
       dirty = false;
       announceNext = false;
@@ -508,6 +547,10 @@
     blobUrls.forEach(function (u) { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } });
     blobUrls = [];
     mediaFiles = {};
+    if (live) clearTimeout(live.cursorTimer);
+    live = null;
+    livePictures = {};
+    viewing = false;
     server.reset();
     if (x2tPromise) x2tPromise.then(x2tClear, function () {});
     wipeStorage();
@@ -521,7 +564,7 @@
 
   function canAsk() {
     var api = editorApi();
-    return !!(window.HetuOfficeAsk && kind && kind.mode === 'edit' && window.HetuOfficeAsk.can(fileExt) && api &&
+    return !!(window.HetuOfficeAsk && canEdit() && window.HetuOfficeAsk.can(fileExt) && api &&
       typeof api.getJsApi === 'function' && typeof api.callCommand === 'function');
   }
 
@@ -960,9 +1003,14 @@
       this.changes = 0;
       this.imageN = 0;
     },
-    send: function (obj) {
+    // Two people may put a picture in at the same moment: the name carries the person's number.
+    pictureName: function (ext) {
+      return 'media/hetu' + (live && live.index ? live.index + 'x' : '') + (++this.imageN) + '.' + ext;
+    },
+    send: function (obj, had, before) {
       var s = this.socket;
-      if (s) s._deliver(obj);
+      if (s) s._deliver(obj, had, before);
+      else if (had) had();
     },
     license: function () {
       this.send({
@@ -985,6 +1033,7 @@
     },
     onMessage: function (data) {
       if (!data || typeof data !== 'object') return;
+      if (live && data.type !== 'openDocument') return liveMessage(data);
       switch (data.type) {
         case 'auth': this.auth(data); break;
         case 'getLock': this.getLock(data); break;
@@ -1012,7 +1061,7 @@
           idOriginal: String(user.id || 'hetu'),
           username: String(user.username || 'Hetu'),
           indexUser: indexUser,
-          view: kind ? kind.mode !== 'edit' : false,
+          view: kind ? !canEdit() : false,
           connectionId: randomId(),
           isCloseCoAuthoring: false
         }],
@@ -1024,8 +1073,11 @@
         settings: {},
         openedAt: now
       });
-      // The file is handed over once, on the first sign-in of this editor; a later sign-in (reconnect) must not
-      // reload it (the edits would be lost).
+      this.handOver(now);
+    },
+    // The file is handed over once, on the first sign-in of this editor; a later sign-in (reconnect) must not reload
+    // it (the edits would be lost).
+    handOver: function (now) {
       if (this.urls && !this.opened) {
         this.opened = true;
         this.send({ type: 'documentOpen', data: { type: 'open', status: 'ok', openedAt: now, data: this.urls } });
@@ -1102,9 +1154,11 @@
         return fetch(src).then(function (r) { return r.blob(); }).then(function (blob) {
           var ext = ({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/bmp': 'bmp',
             'image/svg+xml': 'svg', 'image/webp': 'webp' })[blob.type] || 'png';
-          var path = 'media/hetu' + (++self.imageN) + '.' + ext;
+          if (live && blob.size > LIVE_PICTURE) return null;
+          var path = self.pictureName(ext);
           return blob.arrayBuffer().then(function (ab) {
             mediaFiles[path] = new Uint8Array(ab);
+            if (live) livePicture(path, mediaFiles[path]);
             return { path: path, url: blobUrl(blob, blob.type) };
           });
         }).catch(function () { return null; });
@@ -1156,11 +1210,11 @@
           ? (IMAGE_EXTS[nameExt] || IMAGE_TYPES[String(f.type || '').toLowerCase()]) : null;
         if (!f || typeof f.arrayBuffer !== 'function') { later(null, 'read'); return true; }
         if (!ext) { later(null, 'ext'); return true; }
-        if (typeof f.size === 'number' && f.size > IMAGE_MAX) { later(null, 'size'); return true; }
+        if (typeof f.size === 'number' && f.size > (live ? LIVE_PICTURE : IMAGE_MAX)) { later(null, 'size'); return true; }
         picks.push({ file: f, ext: ext });
       }
     } catch (e) { later(null, 'read'); return true; }
-    if (state !== 'open' || !kind || kind.mode !== 'edit' || !picks.length) { later(null, 'read'); return true; }
+    if (state !== 'open' || !canEdit() || !picks.length) { later(null, 'read'); return true; }
     var opened = editor;
     Promise.all(picks.map(function (p) {
       return Promise.resolve(p.file.arrayBuffer()).then(function (ab) {
@@ -1172,8 +1226,9 @@
       if (state !== 'open' || editor !== opened) return finish(null, 'read');
       // Kept only when every picture was read, so a failed insert leaves nothing behind.
       finish(all.map(function (bytes, k) {
-        var path = 'media/hetu' + (++server.imageN) + '.' + picks[k].ext;
+        var path = server.pictureName(picks[k].ext);
         mediaFiles[path] = bytes;
+        if (live) livePicture(path, bytes);
         return { path: path, url: blobUrl(bytes, mimeOf(path)) };
       }));
     }, function (err) {
@@ -1182,6 +1237,278 @@
     });
     return true;
   };
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Two people in one file (OF-60, 30 Dec 2026; the rules are in together.js, the messages at the top of this file).
+  var LIVE_PIECE = 60000; // bytes in one message to the app
+  var LIVE_PIECES = 100; // at most this many pieces for one message (about 6 MB)
+  var LIVE_PICTURE = 2000000; // the biggest picture that can be put in while two people have the file open
+  var LIVE_CURSOR = 1000; // ms between two cursor messages
+  var LIVE_ROUND = 500; // ms between two rounds of handing over my changes
+
+  function startLive(o) {
+    if (!window.HetuOfficeRoom) throw new Error('this editor cannot open a file for two people');
+    live = {
+      me: String(o.me || ''), id: String(o.id || 'hetu').slice(0, 64), name: String(o.name || '').slice(0, 120),
+      raw: 0, // the last number taken from the server
+      n: 0, // my own messages, counted (inside the lock: the server can neither repeat nor drop one unseen)
+      heard: {}, // from -> the last message of that person
+      pieces: {}, // from -> the message that is coming in pieces
+      index: 0, print: '', joined: false, ended: false,
+      saving: false, // my change is on its way: the editor's own repeat after a minute is not sent again
+      given: 0, taken: 0, // the last change of the other person given to my editor / put into the file by it
+      waiting: 0, // messages for my editor that it has not had yet
+      inCell: false, // a cell is being typed in
+      fed: 0, // the number of the last one it has had
+      savedTo: 0, askedAt: 0, cursorAt: 0, cursorTimer: null, cursor: null
+    };
+    live.room = new window.HetuOfficeRoom({
+      kind: kind.documentType, build: { version: BUILD.version, number: BUILD.number }, emit: liveAnswer, picture: livePictureIn
+    });
+  }
+
+  // What the file looks like once opened (FNV-1a, 2 x 32 bits). Changes only fit when both start from exactly the same.
+  function livePrint(bin) {
+    var a = 0x811c9dc5, b = 0x1b873593;
+    for (var i = 0; i < bin.length; i++) {
+      a = Math.imul(a ^ bin[i], 0x01000193);
+      b = Math.imul(b ^ bin[i], 0x01000193) + 0x9e3779b9 | 0;
+    }
+    live.print = BUILD.version + '.' + BUILD.number + '-' + bin.length + '-' + (a >>> 0).toString(16) + '-' + (b >>> 0).toString(16);
+  }
+
+  // When the first change of the other person comes in, the editor loads every style of the file's fonts and takes no keys
+  // until they are there: that would swallow two or three letters of a person who is typing. So this is done once while
+  // the file opens: the editor is given a change that belongs to nothing (4 zero bytes = no object; it is dropped by the
+  // editor and never leaves this page). A font that comes into the file later still does it once, as in ONLYOFFICE itself.
+  function liveWarm(then) {
+    var ended = false; var busy = 0;
+    var finish = function () { if (!ended) { ended = true; clearTimeout(timer); then(); } };
+    var timer = setTimeout(finish, 6000);
+    if (kind.documentType === 'cell' || !canEdit() || live.ended) return finish();
+    var api = editorApi(); var applied = false; var l = live;
+    var check = function () { if (applied && busy <= 0) setTimeout(finish, 50); };
+    try {
+      api.asc_registerCallback('asc_onStartAction', function (type) { if (type === 1) busy += 1; });
+      api.asc_registerCallback('asc_onEndAction', function (type) { if (type === 1) busy -= 1; check(); });
+      api.asc_registerCallback('asc_onApplyChanges', function () { applied = true; setTimeout(check, 0); });
+      server.send({
+        type: 'saveChanges', endSaveChanges: true, locks: [], excelAdditionalInfo: null,
+        changes: [{ change: JSON.stringify('4;AAAAAA=='), user: 'hetu-none', useridoriginal: 'hetu-none', time: 0 }],
+        changesIndex: l.room.changes.length, syncChangesIndex: l.room.changes.length
+      }, function () { api.asc_Save(true); });
+    } catch (e) { finish(); }
+    return undefined;
+  }
+
+  function liveFail(reason, quiet) {
+    if (!live || live.ended) return;
+    live.ended = true;
+    clearTimeout(live.cursorTimer);
+    if (!quiet) post('liveFailed', { reason: reason });
+    // The editor's own way out: the file stays readable, nothing more can be typed.
+    server.send({ type: 'drop', code: 4001, description: '' });
+  }
+
+  function liveSend(d) {
+    if (!live || live.ended) return;
+    var bytes = new TextEncoder().encode(JSON.stringify(d));
+    var of = Math.max(1, Math.ceil(bytes.length / LIVE_PIECE));
+    if (of > LIVE_PIECES) return liveFail('big');
+    live.n += 1;
+    for (var i = 0; i < of; i++) {
+      var part = bytes.subarray(i * LIVE_PIECE, (i + 1) * LIVE_PIECE);
+      var out = new Uint8Array(8 + part.length);
+      new DataView(out.buffer).setUint32(0, live.n);
+      new DataView(out.buffer).setUint16(4, i);
+      new DataView(out.buffer).setUint16(6, of);
+      out.set(part, 8);
+      post('liveOut', { bytes: out.buffer }, [out.buffer]);
+    }
+  }
+
+  function liveIn(m) {
+    if (live.ended) return;
+    var seq = Number(m.seq); var from = String(m.from || '');
+    if (seq <= live.raw) return; // had it
+    if (seq !== live.raw + 1) return liveFail('order');
+    live.raw = seq;
+    var done = function (kindOf, data) {
+      live.room.take({ seq: seq, at: Number(m.at) || 0, from: from, kind: kindOf, data: data });
+      liveDirty();
+    };
+    if (m.kind === 'leave') {
+      delete live.pieces[from];
+      done('leave');
+      if (from === live.me) liveFail('lost');
+      return;
+    }
+    var b = m.bytes instanceof ArrayBuffer ? new Uint8Array(m.bytes) : null;
+    if (!b || b.length < 8) return liveFail('order');
+    var v = new DataView(b.buffer);
+    var n = v.getUint32(0), i = v.getUint16(4), of = v.getUint16(6);
+    var last = live.heard[from] || 0;
+    if (n <= last) return; // the server handed the same message out twice
+    var p = live.pieces[from];
+    if (!p || p.n !== n) p = live.pieces[from] = { n: n, of: of, next: 0, parts: [], size: 0 };
+    if (i < p.next) return; // the same piece twice
+    if (n !== last + 1 || of !== p.of || i !== p.next || of > LIVE_PIECES) return liveFail('order');
+    p.parts.push(b.subarray(8));
+    p.size += b.length - 8;
+    p.next += 1;
+    if (p.next < p.of) return;
+    delete live.pieces[from];
+    live.heard[from] = n;
+    var all = new Uint8Array(p.size); var at = 0;
+    p.parts.forEach(function (x) { all.set(x, at); at += x.length; });
+    var data = null;
+    try { data = JSON.parse(new TextDecoder().decode(all)); } catch (e) { return liveFail('order'); }
+    done('msg', data);
+  }
+
+  // The editor's own messages.
+  function liveMessage(data) {
+    if (live.ended) return;
+    switch (data.type) {
+      case 'auth':
+        if (live.joined) return;
+        if (!liveWatch()) return liveFail('order'); // could not tell when the other's changes are in the file
+        live.joined = true;
+        liveSend({ t: 'join', user: { id: live.id, name: live.name }, view: !canEdit(), print: live.print });
+        return;
+      case 'saveChanges':
+        if (data.reSave && live.saving) return; // the first one still comes
+        live.saving = true;
+        liveSend({ t: 'm', d: { type: data.type, changes: data.changes, startSaveChanges: data.startSaveChanges,
+          endSaveChanges: data.endSaveChanges, isCoAuthoring: data.isCoAuthoring, isExcel: data.isExcel,
+          deleteIndex: data.deleteIndex, excelAdditionalInfo: data.excelAdditionalInfo, unlock: data.unlock,
+          releaseLocks: data.releaseLocks } });
+        return;
+      case 'getLock':
+        return liveSend({ t: 'm', d: { type: data.type, block: data.block, seen: live.fed } });
+      case 'isSaveLock':
+        // The editor would ask after every key. Half a second between two rounds is enough for the eye.
+        setTimeout(function (l) {
+          if (l !== live) return;
+          l.askedAt = Date.now();
+          liveSend({ t: 'm', d: { type: 'isSaveLock' } });
+        }, Math.max(0, live.askedAt + LIVE_ROUND - Date.now()), live);
+        return;
+      case 'unSaveLock':
+        return liveSend({ t: 'm', d: { type: data.type } });
+      case 'unLockDocument':
+        // Asked every time the editor took in a change of the other person: sent only when it says something.
+        if (!data.unlock && !data.isSave && (data.deleteIndex === null || data.deleteIndex === undefined || data.deleteIndex === -1) &&
+            !(data.releaseLocks && liveHasLocks())) return;
+        return liveSend({ t: 'm', d: { type: data.type, unlock: data.unlock, isSave: data.isSave, deleteIndex: data.deleteIndex,
+          releaseLocks: data.releaseLocks } });
+      case 'cursor': return liveCursor(data.cursor);
+      case 'getMessages': return server.send({ type: 'message' });
+      case 'rpc': return livePaths(data);
+      default: return; // close, clientLog, extendSession, authChangesAck, forceSaveStart, message
+    }
+  }
+  function liveHasLocks() {
+    var l = live.room.locks;
+    for (var k in l) if (l[k].from === live.me) return true;
+    return false;
+  }
+
+  // The answers of the Room; only mine are for this editor.
+  function liveAnswer(to, msg) {
+    if (!live || to !== live.me) return;
+    if (msg.type === 'hetuDiffers') return liveFail('differs');
+    if (msg.type === 'hetuLost') return liveFail('lost');
+    if (msg.type === 'savePartChanges' || msg.type === 'unSaveLock') live.saving = false;
+    if (msg.type === 'auth') live.index = msg.indexUser;
+    var change = msg.type === 'saveChanges' ? live.room.seq : 0;
+    var l = live;
+    if (change) l.given = change;
+    l.waiting += 1;
+    var number = live.room.seq;
+    if (msg.hetuRefused) {
+      delete msg.hetuRefused;
+      server.send(msg, function () { l.waiting -= 1; l.fed = number; }, liveRefused);
+      return;
+    }
+    server.send(msg, function () { l.waiting -= 1; l.fed = number; });
+    if (msg.type === 'auth') server.handOver(msg.openedAt);
+  }
+  // Just before the editor hears that a place belongs to the other person. While a cell is being typed in, the editor
+  // closes it without taking the value; every other action waits for the answer. But a cell that was typed and left
+  // within that moment is in my sheet already, and the editor has no way back: the file is opened again (reason "again"),
+  // so that both see the same. What I typed in that moment is gone; the app says so.
+  function liveRefused() {
+    if (!live || live.ended || kind.documentType !== 'cell') return;
+    var api = editorApi();
+    try { if (!live.inCell && api.asc_isDocumentCanSave()) liveFail('again'); } catch (e) { liveFail('again'); }
+  }
+  // True when my editor has put everything it was given into the file.
+  function liveSettled() { return live.waiting === 0 && !live.saving && live.taken >= live.given; }
+  function liveWatch() {
+    try {
+      editorApi().asc_registerCallback('asc_onApplyChanges', function () { if (live) live.taken = live.given; });
+      if (kind.documentType === 'cell') {
+        // 0 = the cell is closed, everything else = it is being typed in (c_oAscCellEditorState)
+        editorApi().asc_registerCallback('asc_onEditCell', function (s) { if (live) live.inCell = s !== 0; });
+      }
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function liveDirty() {
+    if (!live || state !== 'open') return;
+    var now = editorModified || live.saving || live.room.changedAt > live.savedTo;
+    if (now === dirty) return;
+    dirty = now;
+    post('dirty', { dirty: now });
+  }
+  function liveSaved(seq) {
+    live.savedTo = Math.max(live.savedTo, Number(seq) || 0);
+    liveDirty();
+  }
+
+  // Cursor: the newest place, at most once a second; nothing is kept.
+  function liveCursor(cursor) {
+    if (typeof cursor !== 'string' || cursor.length > 20000) return;
+    live.cursor = cursor;
+    if (live.cursorTimer) return;
+    var l = live;
+    l.cursorTimer = setTimeout(function () {
+      l.cursorTimer = null;
+      l.cursorAt = Date.now();
+      if (l.ended || l !== live) return;
+      var out = new TextEncoder().encode(l.cursor).buffer;
+      post('livePass', { bytes: out }, [out]);
+    }, Math.max(0, l.cursorAt + LIVE_CURSOR - Date.now()));
+  }
+  function livePassIn(m) {
+    var p = live.room.person(String(m.from || ''));
+    if (live.ended || !p || m.from === live.me || !(m.bytes instanceof ArrayBuffer) || m.bytes.byteLength > 80000) return;
+    server.send({ type: 'cursor', messages: [{ cursor: new TextDecoder().decode(m.bytes), time: Date.now(), user: p.user.id,
+      useridoriginal: p.user.idOriginal }] });
+  }
+
+  // Pictures travel like the changes (locked by the app), before the change that shows them.
+  function livePicture(path, bytes) {
+    var s = '';
+    for (var i = 0; i < bytes.length; i += 32768) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+    liveSend({ t: 'pic', path: path, data: btoa(s) });
+  }
+  function livePictureIn(path, data) {
+    if (!/^media\/hetu\d+x\d+\.(png|jpg|gif|bmp|svg|webp)$/.test(path) || mediaFiles[path] || data.length > LIVE_PICTURE * 1.4) return;
+    var s = atob(data); var b = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+    mediaFiles[path] = b;
+    livePictures[path] = blobUrl(b, mimeOf(path));
+    if (server.urls && !server.opened) server.urls[path] = livePictures[path];
+  }
+  function livePaths(data) {
+    var d = data.data || {};
+    if (d.type !== 'pathurls') return server.send({ type: 'rpc', responseKey: data.responseKey, data: { status: 'err' } });
+    var list = (Array.isArray(d.data) ? d.data : []).map(function (p) { return livePictures[p] || (server.urls && server.urls[p]) || ''; });
+    return server.send({ type: 'rpc', responseKey: data.responseKey, data: { status: 'ok', data: list } });
+  }
 
   // The socket.io stand-in the patched editor asks for (getSocketIO in sdkjs common/editorscommon.js).
   function FakeSocket() {
@@ -1209,10 +1536,14 @@
       try { list[i](arg); } catch (e) { if (window.console) console.error('Hetu Office:', e); }
     }
   };
-  FakeSocket.prototype._deliver = function (obj) {
+  FakeSocket.prototype._deliver = function (obj, had, before) {
     var self = this;
     obj = JSON.parse(JSON.stringify(obj)); // a copy, as over a socket (nothing shared between the two pages)
-    setTimeout(function () { if (self.connected && server.socket === self) self._fire('message', obj); }, 0);
+    setTimeout(function () {
+      if (before) before();
+      if (self.connected && server.socket === self) self._fire('message', obj);
+      if (had) had();
+    }, 0);
   };
   FakeSocket.prototype.connect = function () {
     if (this.connected || state === 'closed') return this;
@@ -1242,7 +1573,7 @@
   // ---------------------------------------------------------------------------------------------------------------
   wipeStorage();
   if (window.parent !== window && window.DocsAPI && window.DocsAPI.DocEditor) {
-    post('ready');
+    post('ready', window.HetuOfficeRoom ? { live: '1' } : undefined);
   } else if (window.parent !== window) {
     post('error', { reason: 'editor files missing' });
   }

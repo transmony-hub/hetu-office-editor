@@ -13,6 +13,10 @@
 * `bridge/hetu/ask.js` (29 Dec 2026): the "Ask Hetu" bar's part in the file: read the text, apply what the person accepted
   as ONE undo step, take it back. Only fixed program text runs in the editor; the app's data goes in as JSON. After a change
   run `tests/engine/ask.engine.mjs` (the real engine from its public source, in Chrome; its first lines say how).
+* `bridge/hetu/together.js` (30 Dec 2026): several people in one file. The rules of DocumentServer 9.3.0.140 (AGPL) as a machine
+  that gives the same result in every browser: no clock, no chance, nothing from outside the numbered messages. With a new
+  editor version compare them again with its document server. After a change: `node --test tests/*.test.mjs`, then the two
+  real pages of `tests/live/together.live.mjs` (its first lines say how). An old and a new build never open one file together.
 * `tools/assemble.mjs`, `.github/workflows/build.yml`: build and checks. `tests/bridge.test.mjs`: bridge tests.
   `tools/x2t-smoke.cjs`: checks a built x2t (CSV keeps Arabic and Hindi).
 
