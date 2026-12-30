@@ -107,6 +107,7 @@ await t('slides: both write on a slide; the other sees it; saved by one with bot
 });
 // Both work at once without looking: random keys, new lines, deleting, bold, undo. In the end both have the same file.
 let z = Number(process.env.SEED || 5); const rnd = (m) => { z = (z * 1103515245 + 12345) & 0x7fffffff; return z % m; };
+// (A formula at a person's speed: the editor's list of names comes a moment after a letter, and a faster Enter chooses from it.)
 const wild = async (p, tag, times, kindOf) => {
   const kb = p.page.keyboard;
   for (let i = 0; i < times; i++) {
@@ -116,7 +117,7 @@ const wild = async (p, tag, times, kindOf) => {
       case 3: await kb.press(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'][rnd(4)]); break;
       case 4: await kb.press('Control+z'); break;
       case 5: await kb.press('Control+b'); break;
-      case 6: await kb.press(['ArrowDown', 'ArrowRight'][rnd(2)]); if (kindOf === 'cell') { await kb.type(`=SUM(A1:B${1 + rnd(4)})`, { delay: 15 }); await kb.press('Enter'); } break;
+      case 6: await kb.press(['ArrowDown', 'ArrowRight'][rnd(2)]); if (kindOf === 'cell') { await kb.type(`=SUM(A1:B${1 + rnd(4)})`, { delay: 60 }); await p.page.waitForTimeout(500); await kb.press('Enter'); } break;
       case 7: await kb.press('Enter'); break;
       case 8: await kb.press('Control+Shift+ArrowLeft'); await kb.press('Delete'); break;
       case 9: await kb.press(['Home', 'End'][rnd(2)]); break;

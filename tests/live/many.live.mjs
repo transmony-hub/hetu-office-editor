@@ -37,8 +37,8 @@ await t('docs, 4 people: everybody writes in another paragraph at once, then all
 await t('sheets, 4 people: 40 cells at once in four columns, one sum over all of them', async () => {
   const { all, relay } = await group('s.xlsx', 'blank.xlsx', FOUR); await all[0].page.waitForTimeout(800);
   for (const p of all) await p.page.mouse.click(400, 400);
-  // Slowly and with a pause: the editor's list of formula names (after the "D") comes a moment later, and an Enter typed faster than any
-  // person would choose from it, also for one person alone.
+  // Slowly and with a pause: the editor's list of formula names (after the "D") comes a moment later, and an Enter that comes
+  // before it chooses from it. Seen with a computer six times slower also for one person alone: the editor's own behaviour.
   await all[3].inner.evaluate(() => window.Asc.editor.asc_findCell('F1')); await type(all[3], '=SUM(A1:D10)', 90); await all[3].page.waitForTimeout(600); await all[3].page.keyboard.press('Enter'); await all[3].page.waitForTimeout(600);
   await Promise.all(all.map(async (p, i) => { for (let r = 1; r <= 10; r++) await cell(p, 'ABCD'[i] + r, String((i + 1) * r)); }));
   await allAlike(all); await quiet(relay); await fine(all);
