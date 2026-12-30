@@ -17,6 +17,10 @@
   that gives the same result in every browser: no clock, no chance, nothing from outside the numbered messages. With a new
   editor version compare them again with its document server. After a change: `node --test tests/*.test.mjs`, then the two
   real pages of `tests/live/together.live.mjs` (its first lines say how). An old and a new build never open one file together.
+* 31 Dec 2026: the editor takes no key while it waits for its server, so `bridge.js` ("no waiting for the line while somebody
+  types") answers at once what the Room already knows. Never put a slow answer back there: `5 Enter 7 Enter` became 57 in one
+  cell. `tests/live-bridge.test.mjs` (two pages, the real rules, no browser), `tests/live/many.live.mjs` (3 and 4 people, long files,
+  a minute without a line; its files: `tests/live/make-files.py`). "Ask Hetu" answers "format" while several people have the file open.
 * `tools/assemble.mjs`, `.github/workflows/build.yml`: build and checks. `tests/bridge.test.mjs`: bridge tests.
   `tools/x2t-smoke.cjs`: checks a built x2t (CSV keeps Arabic and Hindi; texts inside the cells, patches/x2t/0002).
 

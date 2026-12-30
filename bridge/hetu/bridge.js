@@ -57,6 +57,8 @@
  *    server. The server can only number them. They come back (liveIn) in the same order to everybody, and the Room of
  *    together.js, the same in every browser, works out the answers. This page still has no network and no key.
  *      - liveOut: one piece (at most LIVE_PIECE bytes) of a message; the app sends the pieces one after the other.
+ *        The editor itself does not wait for that way wherever the Room knows the answer already (31 Dec 2026, liveTurn,
+ *        liveHandOver, liveEarly): it takes no key while it waits.
  *      - livePass: where the person's cursor is; not kept, may be lost.
  *      - liveFailed reason: differs (the opened file is not the same as the other person's: other version of the editor)
  *        | again (we both wrote in the same cell in the same moment: open the file again) | order (a message is missing) | lost (away too long, somebody else went on) | big (too much at once).
