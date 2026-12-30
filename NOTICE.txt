@@ -24,6 +24,9 @@ What TRANSMONY Ltd. changed (latest change: 19 December 2026):
   - x2t (ONLYOFFICE core), core/UnicodeConverter/UnicodeConverter.cpp, CUnicodeConverter_Private::fromUnicode
     (19 December 2026): when ICU cannot convert, UTF-8 and UTF-16 text is written correctly instead of each
     character being cut to one byte (patches/x2t/0001-hetu-utf-csv.patch).
+  - x2t (ONLYOFFICE core), core/OOXML/XlsxFormat/Worksheets/SheetData.cpp, CRow::compressCell
+    (31 Dec 2026): a cell with its text inside it, or with a formula without a result, is not empty
+    (patches/x2t/0002-hetu-inline-text.patch).
   - Added the Hetu bridge page (index.html, hetu/), which hands the file between the Hetu app and the editor inside
     the browser and converts it with x2t.
   - Build only: inline scripts of the built pages are moved into files beside them, the service worker is left out,

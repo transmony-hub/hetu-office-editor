@@ -1,11 +1,14 @@
 // 30 Dec 2026 (OF-60): two real browser pages with the real built editor and this repo's bridge, for the tests in this folder.
 // Not part of `node --test tests/*.mjs` (it needs a built editor and Chrome). By hand:
 //   SITE=<an unpacked release .tar.gz> PLAYWRIGHT_FROM=<folder with node_modules/playwright-core> CHROME=/usr/bin/google-chrome \
-//   FILES=<folder with blank.docx, tpl-letter.docx, tpl-budget.xlsx, tpl-pitch.pptx> node tests/live/together.live.mjs
+//   FILES=<the Hetu app's app/assets/office> node tests/live/together.live.mjs [words of one test's name]
+//   python3 tests/live/make-files.py /tmp/made && MADE=/tmp/made ... node tests/live/many.live.mjs
 // The editor's address and the app's address are two origins, as on the real site. The "server" here only numbers what
 // it is given and hands it to everybody, late and to each page at another speed.
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -101,4 +104,42 @@ export class Person {
   async close({ say = true } = {}) { if (say) this.relay.leave(this.me); await this.page.context().close(); }
 }
 export const until = async (what, fn, ms = 20000) => { const t = Date.now(); let last; for (;;) { last = await fn(); if (last) return last; if (Date.now() - t > ms) throw new Error('not in time: ' + what); await new Promise((ok) => setTimeout(ok, 150)); } };
-export const file = (n) => fs.readFileSync(path.join(FILES, n)).toString('base64');
+export const file = (n) => fs.readFileSync([FILES, process.env.MADE || ''].map((d) => path.join(d, n)).find((f) => fs.existsSync(f)) || n).toString('base64');
+
+// ---- what both test files use (31 Dec 2026) ----
+export const words = (xml) => [...xml.matchAll(/<w:p[ >].*?<\/w:p>/gs)].map((m) => [...m[0].matchAll(/<w:t[^>]*>([^<]*)</g)].map((x) => x[1]).join('')).join('\n');
+export const quiet = async (relay, ms) => { let last = -1; await until('quiet', async () => { const now = relay.log.length; const same = now === last; last = now; await new Promise((ok) => setTimeout(ok, 700)); return same; }, ms); };
+// Everybody's screen says the same (and has these words). If not: what each one says around the first difference.
+export const allAlike = async (list, has = [], ms = 25000) => {
+  let texts = [];
+  return until('all the same with ' + has, async () => { texts = await Promise.all(list.map((p) => p.text())); return texts.every((x) => x === texts[0]) && has.every((h) => texts[0].includes(h)) && texts[0]; }, ms).catch((e) => {
+    let at = 0; while (at < texts[0].length && texts.every((x) => x[at] === texts[0][at])) at++;
+    const missing = has.filter((h) => !texts[0].includes(h)).join(', ');
+    throw new Error(`${e.message}${missing && `; missing: ${missing}`}` + texts.map((x, i) => `\n   ${list[i].name} (${x.length}): ${missing && at === x.length ? x.slice(0, 500) : x.slice(Math.max(0, at - 80), at + 160)}`).join(''));
+  });
+};
+export const alike = (a, b, ...has) => allAlike([a, b], has);
+export const cell = async (p, ref, text) => { await p.inner.evaluate((r) => { const api = window.Asc.editor; api.asc_findCell(r); }, ref); await p.page.waitForTimeout(150); await p.page.keyboard.type(text, { delay: 15 }); await p.page.keyboard.press('Enter'); };
+export function suite(k) {
+  const only = process.argv[2]; let n = 0; const bad = [];
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hetu-live-'));
+  const unzip = (bytes, inner) => { const f = path.join(tmp, 'x.zip'); fs.writeFileSync(f, Buffer.from(bytes, 'base64')); try { return execFileSync('unzip', ['-p', f, inner], { encoding: 'utf8', maxBuffer: 2e8 }); } catch (e) { return e.stdout || ''; } };
+  const t = async (name, fn) => {
+    if (only && !name.includes(only)) return;
+    const at = Date.now();
+    try { await fn(); n++; console.log('ok', name, `(${Date.now() - at} ms)`); } catch (e) {
+      bad.push(name); console.log('NOT OK', name, e.message);
+      let i = 0; for (const c of k.browser.contexts()) for (const p of c.pages()) await p.screenshot({ path: path.join(os.tmpdir(), `live-${bad.length}-${++i}.png`) }).catch(() => {});
+    }
+    for (const c of k.browser.contexts()) await c.close().catch(() => {});
+  };
+  const two = async (name, from, lagA = 30, lagB = 110) => { const { relay, all: [a, b] } = await group(name, from, [lagA, lagB]); return { relay, a, b }; };
+  const NAMES = ['Anna', 'Ben', 'Cara', 'Dev'];
+  const group = async (name, from, lags) => {
+    const relay = new Relay(); const all = [];
+    for (let i = 0; i < lags.length; i++) all.push(await new Person(k, relay, `${NAMES[i].toLowerCase()}-1`, NAMES[i], { lag: lags[i] }).open(name, file(from)));
+    return { relay, all };
+  };
+  const end = async () => { fs.rmSync(tmp, { recursive: true, force: true }); await k.close(); console.log(`${n} ok, ${bad.length} not ok`); process.exit(bad.length ? 1 : 0); };
+  return { t, two, group, end, tmp, unzip };
+}

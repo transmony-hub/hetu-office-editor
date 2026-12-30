@@ -18,7 +18,7 @@
   editor version compare them again with its document server. After a change: `node --test tests/*.test.mjs`, then the two
   real pages of `tests/live/together.live.mjs` (its first lines say how). An old and a new build never open one file together.
 * `tools/assemble.mjs`, `.github/workflows/build.yml`: build and checks. `tests/bridge.test.mjs`: bridge tests.
-  `tools/x2t-smoke.cjs`: checks a built x2t (CSV keeps Arabic and Hindi).
+  `tools/x2t-smoke.cjs`: checks a built x2t (CSV keeps Arabic and Hindi; texts inside the cells, patches/x2t/0002).
 
 ## Owner decisions
 * 10 Dec 2026: no document server; the server never sees document contents. No storage in the browser, no

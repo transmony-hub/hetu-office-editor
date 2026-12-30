@@ -54,6 +54,9 @@ leaves the browser.
   `core/UnicodeConverter/UnicodeConverter.cpp`, when ICU cannot convert (it cannot in the WebAssembly build), UTF-8
   and UTF-16 text is written correctly instead of every character being cut to one byte (a CSV lost Arabic, Hindi and
   every other non-Latin letter). `tools/x2t-smoke.cjs` checks the built x2t with `tests/fixtures/unicode.xlsx`.
+  `0002-hetu-inline-text.patch` (31 Dec 2026): in `core/OOXML/XlsxFormat/Worksheets/SheetData.cpp`, a spreadsheet cell with its
+  text inside it (`inlineStr`, as files made by programs have) or with a formula without a result is no longer taken for an
+  empty one: such texts side by side all became the first one. The same smoke check uses `tests/fixtures/inline.xlsx`.
 * `tests/bridge.test.mjs`: the bridge's message tests (origin checks, save, export, print, keys, pictures from a file
   with the code of `patches/sdkjs/0003` and no network request), run with
   `node --test tests/` (no packages needed).

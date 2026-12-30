@@ -563,6 +563,9 @@
   var asking = false;
 
   function canAsk() {
+    // 31 Dec 2026 (OF-60): not while several people have the file open. One step of "Ask Hetu" and its "Undo" look at the
+    // whole file, which the others change meanwhile. The app shows no bar there; asked all the same, the answer is "format".
+    if (live) return false;
     var api = editorApi();
     return !!(window.HetuOfficeAsk && canEdit() && window.HetuOfficeAsk.can(fileExt) && api &&
       typeof api.getJsApi === 'function' && typeof api.callCommand === 'function');

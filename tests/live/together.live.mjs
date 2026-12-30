@@ -2,33 +2,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { kit, Relay, Person, until, file } from './kit.mjs';
+import { kit, suite, Relay, Person, until, file, words, alike, quiet, cell } from './kit.mjs';
 
-const only = process.argv[2];
 const k = await kit();
-let n = 0; const bad = [];
-const t = async (name, fn) => {
-  if (only && !name.includes(only)) return;
-  const at = Date.now();
-  try { await fn(); n++; console.log('ok', name, `(${Date.now() - at} ms)`); } catch (e) {
-    bad.push(name); console.log('NOT OK', name, e.message);
-    let i = 0; for (const c of k.browser.contexts()) for (const p of c.pages()) await p.screenshot({ path: path.join(os.tmpdir(), `live-${bad.length}-${++i}.png`) }).catch(() => {});
-  }
-  for (const c of k.browser.contexts()) await c.close().catch(() => {});
-};
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hetu-live-'));
-const unzip = (bytes, inner) => { const f = path.join(tmp, 'x.zip'); fs.writeFileSync(f, Buffer.from(bytes, 'base64')); try { return execFileSync('unzip', ['-p', f, inner], { encoding: 'utf8', maxBuffer: 5e7 }); } catch (e) { return e.stdout || ''; } };
-const words = (xml) => [...xml.matchAll(/<w:p[ >].*?<\/w:p>/gs)].map((m) => [...m[0].matchAll(/<w:t[^>]*>([^<]*)</g)].map((x) => x[1]).join('')).join('\n');
-const two = async (name, from, lagA = 30, lagB = 110) => {
-  const relay = new Relay();
-  const a = await new Person(k, relay, 'anna-1', 'Anna', { lag: lagA }).open(name, file(from));
-  const b = await new Person(k, relay, 'ben-1', 'Ben', { lag: lagB }).open(name, file(from));
-  return { relay, a, b };
-};
-const alike = (a, b, ...has) => until('both the same with ' + has, async () => { const [x, y] = [await a.text(), await b.text()]; return x === y && has.every((h) => x.includes(h)) && x; }, 25000);
-const quiet = async (relay) => { let last = -1; await until('quiet', async () => { const now = relay.log.length; const same = now === last; last = now; await new Promise((ok) => setTimeout(ok, 700)); return same; }); };
+const { t, two, end, tmp, unzip } = suite(k);
 
 await t('docs: both type in the same paragraph at the same moment; both screens end the same, nothing is lost', async () => {
   const { a, b } = await two('letter.docx', 'tpl-letter.docx');
@@ -78,7 +56,6 @@ await t('docs: a picture of one is seen and saved by the other', async () => {
   const list = execFileSync('unzip', ['-l', f], { encoding: 'utf8' });
   assert.match(list, /word\/media\/[^\s]+\.png/); assert.match(unzip(s.bytes, 'word/document.xml'), /<pic:pic/);
 });
-const cell = async (p, ref, text) => { await p.inner.evaluate((r) => { const api = window.Asc.editor; api.asc_findCell(r); }, ref); await p.page.waitForTimeout(150); await p.page.keyboard.type(text, { delay: 15 }); await p.page.keyboard.press('Enter'); };
 await t('sheets: two cells at the same time, a formula follows, and a row put in moves the other person\'s work', async () => {
   const { a, b, relay } = await two('sheet.xlsx', 'blank.xlsx');
   await a.page.waitForTimeout(800); // a sheet takes no keys in the first moment after it opened, also for one person alone
@@ -182,11 +159,21 @@ await t('one goes away (closed, or the line is gone): the other goes on, saves, 
 await t('a slow line for some seconds in the middle of typing: everything arrives', async () => {
   const { a, b } = await two('letter.docx', 'tpl-letter.docx');
   for (const p of [a, b]) { await p.page.mouse.click(500, 420); await p.page.keyboard.press('Control+Home'); }
+  await b.page.keyboard.press('End');
   let go; b.held = new Promise((ok) => { go = ok; });
-  await Promise.all([a.page.keyboard.type('First second third ', { delay: 60 }), b.page.keyboard.type('Uno dos tres ', { delay: 90 })]);
+  await Promise.all([a.page.keyboard.type('First second third ', { delay: 60 }), b.page.keyboard.type(' Uno dos tres', { delay: 90 })]);
   await a.page.waitForTimeout(4000); b.held = null; go();
-  await alike(a, b, 'First second third ');
-  const x = await alike(a, b); for (const w of ['Uno', 'dos', 'tres']) assert.ok(x.includes(w), x.slice(0, 200));
+  await alike(a, b, 'First second third ', ' Uno dos tres');
+});
+await t('docs: both at exactly the same spot, one with a slow line: the words may be mixed, but no letter is lost and both see the same', async () => {
+  // Two cursors on one spot are one place for the editor: what comes in goes in there, also in the middle of a word.
+  const { a, b, relay } = await two('letter.docx', 'tpl-letter.docx'); const was = JSON.parse(await a.text())[1][0].t;
+  for (const p of [a, b]) { await p.page.mouse.click(500, 420); await p.page.keyboard.press('Control+Home'); }
+  let go; b.held = new Promise((ok) => { go = ok; });
+  await Promise.all([a.page.keyboard.type('First second third ', { delay: 60 }), b.page.keyboard.type('UNO DOS TRES ', { delay: 90 })]);
+  await a.page.waitForTimeout(3000); b.held = null; go(); await quiet(relay);
+  const now = JSON.parse(await alike(a, b))[1][0].t.slice(0, -was.length); const letters = (x) => x.replace(/ /g, '');
+  assert.equal(letters(now.replace(/[A-EG-Z]/g, '')), 'Firstsecondthird', now); assert.equal(letters(now.replace(/F|[a-z]/g, '')), 'UNODOSTRES', now);
 });
 await t('a number is missing, or I was counted as gone: the editor stops, can be read, and a copy can still be taken', async () => {
   for (const how of ['order', 'lost']) {
@@ -217,7 +204,4 @@ await t('one person, a file that is not shared: exactly as before', async () => 
   await until('unsaved', () => a.dirty()); const s = await a.save();
   assert.ok(words(unzip(s.bytes, 'word/document.xml')).includes('Alone. ')); assert.equal(s.seq, undefined); assert.equal(relay.log.length, 0);
 });
-fs.rmSync(tmp, { recursive: true, force: true });
-await k.close();
-console.log(`${n} ok, ${bad.length} not ok`);
-process.exit(bad.length ? 1 : 0);
+await end();

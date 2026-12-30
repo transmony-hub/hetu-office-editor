@@ -1,0 +1,24 @@
+diff --git a/core/OOXML/XlsxFormat/Worksheets/SheetData.cpp b/core/OOXML/XlsxFormat/Worksheets/SheetData.cpp
+index 5776093..1eabbd1 100644
+--- a/core/OOXML/XlsxFormat/Worksheets/SheetData.cpp
++++ b/core/OOXML/XlsxFormat/Worksheets/SheetData.cpp
+@@ -4702,7 +4702,9 @@ namespace OOX
+         }
+         bool CRow::compressCell(CCell* pCell)
+         {
+-            if(!pCell->m_oValue.IsInit() && !pCell->m_oFormula.IsInit() && !m_arrItems.empty())
++            // Hetu Office (changed by TRANSMONY Ltd., 31 Dec 2026): a cell with its text inside it (t="inlineStr") or with a formula that has
++            // no result yet is not empty. Such texts side by side in one look all became the first one, and an empty cell took its neighbour's.
++            if(!pCell->m_oValue.IsInit() && !pCell->m_oRichText.IsInit() && !pCell->m_oFormula.IsInit() && !m_arrItems.empty())
+             {
+                 auto prevCell = m_arrItems.back();
+                 if(!prevCell->m_oRepeated.IsInit())
+@@ -4710,7 +4712,7 @@ namespace OOX
+                     prevCell->m_oRepeated = 1;
+                 }
+ 
+-                if(!prevCell->m_oValue.IsInit())
++                if(!prevCell->m_oValue.IsInit() && !prevCell->m_oRichText.IsInit() && !prevCell->m_oFormula.IsInit())
+                 {
+                     if((!prevCell->m_oCol.IsInit()&& !pCell->m_oCol.IsInit())
+                         ||(prevCell->m_oCol.IsInit()&& pCell->m_oCol.IsInit() && (prevCell->m_oCol.get() + prevCell->m_oRepeated.get()) == pCell->m_oCol.get()))
