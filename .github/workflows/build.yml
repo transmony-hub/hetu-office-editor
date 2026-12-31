@@ -30,7 +30,7 @@ jobs:
         with:
           node-version: 20
       - name: Bridge message tests
-        run: node --test tests/bridge.test.mjs
+        run: node --test tests/*.test.mjs # 31 Dec 2026: ask.js and together.js too
       - name: Our patches apply to the pinned sdkjs
         run: |
           set -euo pipefail
@@ -50,13 +50,14 @@ jobs:
           done
           git -C web-apps-check init -q
           for p in patches/web-apps/*.patch; do git -C web-apps-check apply --check --verbose "$GITHUB_WORKSPACE/$p"; done
-      - name: Our x2t patch applies to the pinned x2t (only the file it changes, stored as upstream has it)
+      - name: Our x2t patches apply to the pinned x2t (only the files they change, stored as upstream has them)
         run: |
           set -euo pipefail
           X2T_WASM_COMMIT=$(grep '^X2T_WASM_COMMIT=' UPSTREAM.env | cut -d= -f2)
-          mkdir -p x2t-check/core/UnicodeConverter
-          curl -fsSL -o x2t-check/core/UnicodeConverter/UnicodeConverter.cpp \
-            "https://raw.githubusercontent.com/cryptpad/onlyoffice-x2t-wasm/$X2T_WASM_COMMIT/core/UnicodeConverter/UnicodeConverter.cpp"
+          for f in $(grep -h '^+++ b/' patches/x2t/*.patch | tr -d '\r' | cut -c7- | sort -u); do
+            mkdir -p "x2t-check/$(dirname "$f")"
+            curl -fsSL -o "x2t-check/$f" "https://raw.githubusercontent.com/cryptpad/onlyoffice-x2t-wasm/$X2T_WASM_COMMIT/$f"
+          done
           git -C x2t-check init -q
           for p in patches/x2t/*.patch; do git -C x2t-check apply --check --verbose "$GITHUB_WORKSPACE/$p"; done
 
@@ -100,8 +101,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
-      - name: CSV keeps Arabic and Hindi (UTF-8)
-        run: node tools/x2t-smoke.cjs x2t-out tests/fixtures/unicode.xlsx
+      - name: CSV keeps Arabic and Hindi (UTF-8); texts inside the cells stay what they are
+        run: node tools/x2t-smoke.cjs x2t-out tests/fixtures/unicode.xlsx tests/fixtures/inline.xlsx
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: x2t

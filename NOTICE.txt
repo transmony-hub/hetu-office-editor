@@ -11,7 +11,7 @@ The file converter x2t is ONLYOFFICE core 9.3.0 build 140 (Ascensio System SIA, 
 WebAssembly with the changes of github.com/cryptpad/onlyoffice-x2t-wasm (XWiki CryptPad Team, GNU AGPL v3).
 The fonts are those of github.com/ONLYOFFICE/core-fonts, each under its own open font licence.
 
-What TRANSMONY Ltd. changed (latest change: 19 December 2026):
+What TRANSMONY Ltd. changed (latest change: 31 December 2026):
   - sdkjs, common/editorscommon.js, function getSocketIO: when the page that holds the editor offers a local
     stand-in (window.parent.HetuOfficeSocketIO), the editor uses it instead of a network connection to a document
     server (patches/sdkjs/0001-hetu-local-socket.patch).
@@ -24,6 +24,9 @@ What TRANSMONY Ltd. changed (latest change: 19 December 2026):
   - x2t (ONLYOFFICE core), core/UnicodeConverter/UnicodeConverter.cpp, CUnicodeConverter_Private::fromUnicode
     (19 December 2026): when ICU cannot convert, UTF-8 and UTF-16 text is written correctly instead of each
     character being cut to one byte (patches/x2t/0001-hetu-utf-csv.patch).
+  - x2t (ONLYOFFICE core), core/OOXML/XlsxFormat/Worksheets/SheetData.cpp, CRow::compressCell
+    (31 Dec 2026): a cell with its text inside it, or with a formula without a result, is not empty
+    (patches/x2t/0002-hetu-inline-text.patch).
   - Added the Hetu bridge page (index.html, hetu/), which hands the file between the Hetu app and the editor inside
     the browser and converts it with x2t.
   - Build only: inline scripts of the built pages are moved into files beside them, the service worker is left out,

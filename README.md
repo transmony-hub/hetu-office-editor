@@ -30,7 +30,10 @@ leaves the browser.
   * catches Ctrl+S / Cmd+S in the editor and asks the app to save (`requestSave`); the other Office keys are the
     editor's own ([docs/SHORTCUTS.md](docs/SHORTCUTS.md));
   * stands in for the ONLYOFFICE document server for one person (licence, open, locks, save acknowledgements), in the
-    page, keeping nothing.
+    page, keeping nothing;
+  * (30 Dec 2026) lets several people write in one file: `bridge/hetu/together.js` holds the document server's rules (who
+    holds what, whose turn it is) and runs in every browser over one numbered order of messages. The app locks each message;
+    its server only numbers it and never sees a document.
 * `patches/sdkjs/`: **our only changes to ONLYOFFICE's code**, three small hooks that do nothing unless the page holding
   the editor offers the bridge:
   * `0001-hetu-local-socket.patch`: in `common/editorscommon.js`, `getSocketIO()` returns the bridge's stand-in
@@ -51,6 +54,9 @@ leaves the browser.
   `core/UnicodeConverter/UnicodeConverter.cpp`, when ICU cannot convert (it cannot in the WebAssembly build), UTF-8
   and UTF-16 text is written correctly instead of every character being cut to one byte (a CSV lost Arabic, Hindi and
   every other non-Latin letter). `tools/x2t-smoke.cjs` checks the built x2t with `tests/fixtures/unicode.xlsx`.
+  `0002-hetu-inline-text.patch` (31 Dec 2026): in `core/OOXML/XlsxFormat/Worksheets/SheetData.cpp`, a spreadsheet cell with its
+  text inside it (`inlineStr`, as files made by programs have) or with a formula without a result is no longer taken for an
+  empty one: such texts side by side all became the first one. The same smoke check uses `tests/fixtures/inline.xlsx`.
 * `tests/bridge.test.mjs`: the bridge's message tests (origin checks, save, export, print, keys, pictures from a file
   with the code of `patches/sdkjs/0003` and no network request), run with
   `node --test tests/` (no packages needed).
