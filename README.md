@@ -47,6 +47,10 @@ leaves the browser.
     uploading them to a document server; `UploadImageUrls()` (used only by the desktop app) answers as a failed
     upload. Inside Hetu no picture is ever sent anywhere; the build fails if a built editor file has the upload
     address without this guard.
+  * `0004-hetu-undo-together.patch` (1 Jan 2027): in `cell/api.js`, `_onSaveCallbackInner()`. Several people in one spreadsheet:
+    what a person typed between Ctrl+Z and the next round of saving never reached the others, or the undo went out before it
+    and the screens ended different. Now that work is sent first and the undo is dropped; an undo that has to wait for the
+    answer to a lock is done in the next round. One person alone: nothing changes.
 * `patches/web-apps/` (19 Dec 2026): `0001-hetu-download-formats.patch`: in each editor's
   `main/app/view/FileMenuPanels.js` (Word, Excel, PowerPoint, PDF), File > Download as / Save copy as offer only what the
   bridge makes (the file's own type, PDF, CSV for spreadsheets, the original of a PDF) when the editor runs inside Hetu.

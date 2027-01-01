@@ -1,0 +1,36 @@
+diff --git a/cell/api.js b/cell/api.js
+index ca6305e..781b580 100644
+--- a/cell/api.js
++++ b/cell/api.js
+@@ -3585,9 +3585,29 @@ var editor;
+ 		// Пересылаем свои изменения
+ 		if (this.forceSaveUndoRequest)
+ 		{
++			// Hetu Office (changed by TRANSMONY Ltd., 1 Jan 2027): a spreadsheet takes letters while an undo waits for this
++			// round of saving (the other editors do not). Undo() sends only its own changes: what was typed between Ctrl+Z and
++			// this moment was then cleared from the history and never reached the other people; or, when their changes came in
++			// with this same round (applyChanges() above keeps mine in aCollaborativeActions), it went out after the undo, and
++			// the two screens ended different. Work done since then is sent first, as in every other round, and that undo is
++			// dropped (Ctrl+Z pressed again takes back the newest step). And while the answer to a lock is still out, Undo()
++			// does nothing at all and this round of saving never ended: now the round ends and the undo is done in the next one.
+ 			this.collaborativeEditing.Set_GlobalLock(false);
+-			this.collaborativeEditing.Undo();
+-			this.forceSaveUndoRequest = false;
++			if (History.Have_Changes(true) || this.wbModel.aCollaborativeActions.length > 0)
++			{
++				this.forceSaveUndoRequest = false;
++				this.collaborativeEditing.sendChanges(this.IsUserSave, true);
++			}
++			else if (this.collaborativeEditing.Get_GlobalLock())
++			{
++				this.collaborativeEditing.Set_GlobalLock(true);
++				this.collaborativeEditing.sendChanges(this.IsUserSave, true);
++			}
++			else
++			{
++				this.collaborativeEditing.Undo();
++				this.forceSaveUndoRequest = false;
++			}
+ 		}
+ 		else
+ 		{
