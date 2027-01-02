@@ -136,7 +136,11 @@ await t('docs: 2 x 70 random actions at once (typing, deleting, new lines, bold,
 await t('sheets: 2 x 45 random actions at once: the same cells at the end', async () => {
   const { a, b, relay } = await two('sheet.xlsx', 'blank.xlsx'); await a.page.waitForTimeout(800);
   for (const [p, x] of [[a, 100], [b, 360]]) await p.page.mouse.click(x, 200);
-  await Promise.all([wild(a, '1', 45, 'cell'), wild(b, '2', 45, 'cell')]); await quiet(relay);
+  await Promise.all([wild(a, '1', 45, 'cell'), wild(b, '2', 45, 'cell')]);
+  // On a busy machine Enter can take a name from the list of functions (=SUM(A1:B1)+BASE( ...): the cell stays open, and a person who is
+  // inside a cell gets the other's work only when it is closed, as in every spreadsheet. So both leave their cell first.
+  for (const p of [a, b]) for (let i = 0; i < 2; i++) { await p.page.keyboard.press('Escape'); await p.page.waitForTimeout(200); }
+  await quiet(relay);
   let c = b;
   for (const p of [a, b]) if (await p.page.evaluate(() => got.some((g) => g.type === 'liveFailed'))) { await p.close(); c = await new Person(k, relay, 'x-9', 'X').open('sheet.xlsx', file('blank.xlsx')); if (p === a) { await alike(b, c); return; } }
   await alike(a, c);
@@ -165,6 +169,57 @@ await t('a slow line for some seconds in the middle of typing: everything arrive
   await Promise.all([a.page.keyboard.type('First second third ', { delay: 60 }), b.page.keyboard.type(' Uno dos tres', { delay: 90 })]);
   await a.page.waitForTimeout(4000); b.held = null; go();
   await alike(a, b, 'First second third ', ' Uno dos tres');
+});
+// 1 Jan 2027 (found in the finished app): after Enter the editor asks for the new paragraph and drops every key until the answer is
+// there. With a real line (200 to 600 ms) the first letters of every new line were lost.
+await t('docs: new lines with a slow line: every letter typed right after Enter is there', async () => {
+  const { a, b } = await two('letter.docx', 'tpl-letter.docx', 30, 300);
+  await b.page.mouse.click(500, 420); await b.page.keyboard.press('Control+End');
+  for (const line of ['Alpha one two three', 'Bravo four five six', 'Cocoa seven eight']) { await b.page.keyboard.press('Enter'); await b.page.keyboard.type(line, { delay: 50 }); }
+  await b.page.keyboard.press('Backspace'); await b.page.keyboard.type('T!', { delay: 50 }); await b.page.keyboard.press('Enter'); await b.page.keyboard.press('Enter'); await b.page.keyboard.type('Delta', { delay: 50 }); await b.page.keyboard.press('Control+b'); await b.page.keyboard.type(' bold', { delay: 50 });
+  await alike(a, b, 'Alpha one two three', 'Bravo four five six', 'Cocoa seven eighT!', 'Delta');
+  const s = await b.save(); assert.match(words(unzip(s.bytes, 'word/document.xml')), /Alpha one two three\nBravo four five six\nCocoa seven eighT!\n\nDelta bold/);
+});
+await t('docs: two people write new lines at once, one line is gone for 5 seconds: what was typed comes when it is back, in order', async () => {
+  const { a, b } = await two('letter.docx', 'tpl-letter.docx', 60, 700);
+  await a.page.mouse.click(500, 420); await a.page.keyboard.press('Control+Home'); await b.page.mouse.click(500, 420); await b.page.keyboard.press('Control+End');
+  await b.page.keyboard.press('Enter'); await b.page.keyboard.type('First of Ben', { delay: 40 }); let go; b.held = new Promise((ok) => { go = ok; });
+  const ben = async () => { for (const l of ['Second of Ben', 'Third of Ben', 'Fourth of Ben']) { await b.page.keyboard.press('Enter'); await b.page.keyboard.type(l, { delay: 70 }); } };
+  const anna = async () => { for (const l of ['One of Anna', 'Two of Anna', 'Three of Anna', 'Four of Anna']) { await a.page.keyboard.type(l, { delay: 80 }); await a.page.keyboard.press('Enter'); } };
+  await Promise.all([anna(), ben()]); await b.page.waitForTimeout(2000); b.held = null; go();
+  const now = await alike(a, b, 'One of Anna', 'Two of Anna', 'Three of Anna', 'Four of Anna', 'First of Ben', 'Second of Ben', 'Third of Ben', 'Fourth of Ben');
+  assert.ok(now.indexOf('First of Ben') < now.indexOf('Second of Ben') && now.indexOf('Third of Ben') < now.indexOf('Fourth of Ben'));
+});
+await t('docs: pasted, chosen and deleted with a slow line: nothing is lost and nothing comes twice', async () => {
+  const { a, b } = await two('letter.docx', 'tpl-letter.docx', 30, 400);
+  await b.page.mouse.click(500, 420); await b.page.keyboard.press('Control+End'); const kb = b.page.keyboard;
+  await kb.press('Enter'); await kb.type('Copy me', { delay: 40 }); await b.page.waitForTimeout(1500);
+  await kb.press('Shift+Home'); await kb.press('Control+c'); await kb.press('End'); await kb.press('Enter'); await kb.press('Control+v'); await kb.type(' again', { delay: 40 });
+  await kb.press('Enter'); await kb.type('Wrong', { delay: 40 }); await kb.press('Shift+Home'); await kb.type('Right word', { delay: 40 }); await kb.press('Enter'); await kb.type('End of it', { delay: 40 });
+  await alike(a, b, 'Copy me again', 'Right word', 'End of it'); assert.ok(!/Wrong/.test(await a.text()));
+});
+await t('slides: new lines with a slow line: every letter typed right after Enter is there', async () => {
+  const { a, b } = await two('talk.pptx', 'tpl-pitch.pptx', 30, 300);
+  await b.page.waitForTimeout(800); await b.page.mouse.click(175, 330); await b.page.waitForTimeout(500); await b.page.mouse.click(450, 262); await b.page.waitForTimeout(300); await b.page.keyboard.press('End');
+  await b.page.keyboard.type(' ben', { delay: 50 }); for (const line of ['Alpha one', 'Bravo two']) { await b.page.keyboard.press('Enter'); await b.page.keyboard.type(line, { delay: 50 }); }
+  await alike(a, b, 'Alpha one', 'Bravo two');
+});
+await t('sheets: cells typed one after the other with a slow line: every letter is there', async () => {
+  const { a, b } = await two('b.xlsx', 'blank.xlsx', 30, 300);
+  await b.page.waitForTimeout(800); await b.page.mouse.click(400, 400); await b.page.waitForTimeout(300); // no keys in the first moment after it opened
+  for (const w of ['Alpha one', 'Bravo two', 'Cocoa 3', '4711']) { await b.page.keyboard.type(w, { delay: 50 }); await b.page.keyboard.press('Enter'); }
+  await alike(a, b, 'Alpha one', 'Bravo two', 'Cocoa 3', '4711');
+});
+// 1 Jan 2027 (found by the random test above, 3 of 16 runs under load): an undo in a spreadsheet goes out with the next round of saving.
+// What was typed between Ctrl+Z and that round was thrown away on its way out: one screen had it, the other never got it.
+await t('sheets: Ctrl+Z and typing on at once with a slow line: what was typed reaches the other person', async () => {
+  const { a, b, relay } = await two('sheet.xlsx', 'blank.xlsx', 30, 300); await b.page.waitForTimeout(800);
+  await b.page.mouse.click(100, 200); const K = b.page.keyboard;
+  for (let i = 1; i <= 6; i++) {
+    await K.type(`10${i}`, { delay: 30 }); await K.press('Enter'); await quiet(relay); await b.page.waitForTimeout(700); // arrived: nothing of my own is waiting
+    await K.press('Control+z'); await K.type(`20${i}`, { delay: 30 }); await K.press('Enter'); await K.type(`30${i}`, { delay: 30 }); await K.press('Enter'); await quiet(relay);
+  }
+  await alike(a, b, '201', '301', '203', '303', '206', '306');
 });
 await t('docs: both at exactly the same spot, one with a slow line: the words may be mixed, but no letter is lost and both see the same', async () => {
   // Two cursors on one spot are one place for the editor: what comes in goes in there, also in the middle of a word.

@@ -982,10 +982,84 @@
       if (!w || w.__hetuOfficeKeys) return;
       w.__hetuOfficeKeys = true;
       w.addEventListener('keydown', onKeyFirst, true);
+      ['keydown', 'paste', 'mousedown', 'pointerdown'].forEach(function (ev) { w.addEventListener(ev, onKeyHold, true); });
       w.addEventListener('keydown', onKeyLast, false);
     } catch (e) { /* not this page's frame */ }
   }
   function watchKeys() { watch(frameWindow()); }
+
+  // 1 Jan 2027 (two people in one file; found in the finished app): a new line in a text document has to be asked for, and until
+  // the answer is there the editor throws every key away. In its own document server that is a few milliseconds; here the question
+  // travels to Hetu's server and back (200 to 600 ms), so the first letters of every new line were lost. Now the keys typed in that
+  // moment wait here and are given to the editor in the same order as soon as the answer is in. While a round of saving runs
+  // (isSaveLock ... unSaveLock) the editor does not even ask: it keeps the question until the round is over ("later"). Text documents only: a cell or a
+  // slide takes its letters at once. Not for a letter that is put together by the keyboard's own window (Chinese, Japanese).
+  var HELD_MOST = 5000;
+  var held = { asks: 0, round: false, later: false, keys: [], giving: false };
+  function typingArea() { // where the editor takes its letters from, when it has the focus
+    var w = frameWindow(); var d = w && w.document; var a = d && d.getElementById('area_id');
+    return a && d.activeElement === a ? a : null;
+  }
+  function keysWait() { return !!live && !live.ended && !!kind && kind.documentType === 'word' && (held.asks > 0 || held.later || held.keys.length > 0); }
+  // Keys that change more than the letters of one place: the editor asks for them.
+  function mustAsk(item) {
+    if (!item.text) return !item.key || !/^(Arrow|Home|End|Page|Escape|F\d)/.test(item.key.key);
+    try { return editorApi().can_CopyCut() === true; } catch (e) { return false; } // a letter over a selection takes that out first
+  }
+  function onKeyHold(e) {
+    if (held.giving || !live || live.ended || !kind || kind.documentType !== 'word' || !(held.round || keysWait())) return;
+    if (e.type === 'mousedown' || e.type === 'pointerdown') { // the letters belong to the old place: first they, then the next click
+      if (held.keys.length) { e.preventDefault(); e.stopImmediatePropagation(); }
+      return;
+    }
+    if (!typingArea()) return;
+    var item;
+    if (e.type === 'paste') {
+      item = { paste: {} };
+      ['text/plain', 'text/html'].forEach(function (t) { var v = e.clipboardData && e.clipboardData.getData(t); if (v) item.paste[t] = v; });
+      if (!item.paste['text/plain'] && !item.paste['text/html']) return;
+    } else {
+      if (/^(Shift|Control|Alt|AltGraph|Meta|CapsLock|NumLock|Dead|Process|Unidentified)$/.test(e.key) || e.isComposing || e.keyCode === 229) return;
+      var command = (e.ctrlKey || e.metaKey) && !(e.ctrlKey && e.altKey);
+      if (command && /^[cvx]$/i.test(e.key)) return; // the browser's own; what is pasted comes as "paste"
+      if (!command && !e.altKey && Array.from(e.key).length === 1) item = { text: e.key };
+      else if (e.ctrlKey && e.altKey && Array.from(e.key).length === 1) item = { text: e.key }; // AltGr
+      else item = { key: { key: e.key, code: e.code, keyCode: e.keyCode, which: e.keyCode, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey, bubbles: true, cancelable: true } };
+    }
+    if (!keysWait()) { if (mustAsk(item)) held.later = true; return; } // this one the editor takes; what follows would be lost
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (held.keys.length < HELD_MOST) held.keys.push(item);
+  }
+  function askedFor() { if (live && !live.ended) held.asks += 1; }
+  function answered() {
+    held.asks = Math.max(0, held.asks - 1);
+    giveKeys();
+  }
+  function roundOver() {
+    held.round = false;
+    if (held.later) { held.later = false; giveKeys(); }
+  }
+  function giveKeys() {
+    if (!live || live.ended) { held = { asks: 0, round: false, later: false, keys: [], giving: false }; return; }
+    if (held.asks > 0 || held.later || !held.keys.length) return;
+    if (live.waiting > 0) { setTimeout(giveKeys, 5); return; } // the answer is on its way into the editor
+    var w = frameWindow(); var d = w && w.document; var a = d && d.getElementById('area_id');
+    if (!a) { held.keys = []; return; }
+    held.giving = true;
+    try {
+      if (d.activeElement !== a) a.focus();
+      while (held.keys.length && held.asks === 0 && !held.later) { // a key that asks for a place again stops the rest
+        var k = held.keys.shift();
+        if (held.round && mustAsk(k)) held.later = true;
+        if (k.text) d.execCommand('insertText', false, k.text);
+        else if (k.paste) {
+          var t = new w.DataTransfer(); for (var type in k.paste) t.setData(type, k.paste[type]);
+          a.dispatchEvent(new w.ClipboardEvent('paste', { clipboardData: t, bubbles: true, cancelable: true }));
+        } else { a.dispatchEvent(new w.KeyboardEvent('keydown', k.key)); a.dispatchEvent(new w.KeyboardEvent('keyup', k.key)); }
+      }
+    } catch (e) { if (window.console) console.error('Hetu Office: keys', e); } finally { held.giving = false; }
+  }
   watch(window);
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -1367,6 +1441,7 @@
     var data = null;
     try { data = JSON.parse(new TextDecoder().decode(all)); } catch (e) { return liveFail('order'); }
     done('msg', data);
+    if (from === live.me && data && data.t === 'm' && data.d && data.d.type === 'getLock') answered();
   }
 
   // The editor's own messages.
@@ -1447,7 +1522,7 @@
     try { if (!live.inCell && api.asc_isDocumentCanSave()) liveFail('again'); } catch (e) { liveFail('again'); }
   }
   // True when my editor has put everything it was given into the file.
-  function liveSettled() { return live.waiting === 0 && !live.saving && live.taken >= live.given; }
+  function liveSettled() { return live.waiting === 0 && !live.saving && live.taken >= live.given && !held.asks && !held.later && !held.keys.length; }
   function liveWatch() {
     try {
       editorApi().asc_registerCallback('asc_onApplyChanges', function () { if (live) live.taken = live.given; });
@@ -1545,6 +1620,7 @@
     setTimeout(function () {
       if (before) before();
       if (self.connected && server.socket === self) self._fire('message', obj);
+      if (obj.type === 'unSaveLock' || (obj.type === 'saveLock' && obj.saveLock !== false)) roundOver(); // a question kept until now is out
       if (had) had();
     }, 0);
   };
@@ -1567,6 +1643,8 @@
     if (ev !== 'message' || !this.connected) return this;
     var copy;
     try { copy = JSON.parse(JSON.stringify(data)); } catch (e) { return this; }
+    if (copy.type === 'getLock') askedFor(); // at once: the next key may come before the question is on its way
+    if (copy.type === 'isSaveLock') held.round = true;
     setTimeout(function () { server.onMessage(copy); }, 0);
     return this;
   };

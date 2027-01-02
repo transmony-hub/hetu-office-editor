@@ -7,7 +7,7 @@
 * `bridge/hetu/bridge.js`: the page the app frames. Its message list (both ways) is at the top of the file. The app
   side is `app/lib/platform/office_frame_web.dart` and `mgOffice` in `app/web/mg_web.js` of transmony-hub/mygalaxy.
 * `patches/sdkjs/`: our changes to the editor (three hooks, each a no-op without the bridge: socket, Download as /
-  Print, pictures from a file). `patches/web-apps/`:
+  Print, pictures from a file; 1 Jan 2027, not a hook: an undo in a spreadsheet that several people write in). `patches/web-apps/`:
   Download as lists only the bridge's formats inside Hetu. `patches/x2t/`: our
   change to the converter (UTF-8 / UTF-16 text without ICU, for CSV).
 * `bridge/hetu/ask.js` (29 Dec 2026): the "Ask Hetu" bar's part in the file: read the text, apply what the person accepted
